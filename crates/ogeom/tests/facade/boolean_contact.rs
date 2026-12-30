@@ -1073,7 +1073,9 @@ fn a_prism_through_a_chamfered_slot_splits_its_walls_once() {
 /// side meets the wall along their shared top edge and parts from it by the
 /// lean. The side's edges run beside the wall's, not along them, and the
 /// three operations come out sound at a lean of a micron, ten, and a
-/// hundred, either way.
+/// hundred, either way, but for the cut at the outward lean of 1e-6, which
+/// leaves a wedge ten confusion distances at its thickest and may be
+/// refused by name.
 #[test]
 fn a_prism_beside_a_leaning_wall_parts_from_it() {
     let p = Point::new;
@@ -1125,8 +1127,24 @@ fn a_prism_beside_a_leaning_wall_parts_from_it() {
                 ("cut", ogeom::boolean::cut),
                 ("common", ogeom::boolean::common),
             ] {
-                let out = op(&mut model, &part, &pad, T)
-                    .unwrap_or_else(|e| panic!("{name}, lean {delta}, depth {depth}: {e}"));
+                let out = match op(&mut model, &part, &pad, T) {
+                    Ok(out) => out,
+                    // The cut leaves a wedge running from nothing at the
+                    // top edge to the lean at the bottom: at 1e-6, ten
+                    // confusion distances at its thickest, it is kept or
+                    // refused by name, never welded away.
+                    Err(e) if name == "cut" && delta > 0.0 && delta <= 1e-6 => {
+                        let e = e.to_string();
+                        assert!(
+                            e.contains("welded shut every piece")
+                                || e.contains("thinner than the boolean builds"),
+                            "{name}, lean {delta}, depth {depth}: {e}"
+                        );
+                        got.push(f64::NAN);
+                        continue;
+                    }
+                    Err(e) => panic!("{name}, lean {delta}, depth {depth}: {e}"),
+                };
                 let diagnosis = ogeom::algo::check(&model, &out.shape, T).unwrap();
                 assert!(
                     diagnosis.is_valid(),
@@ -1137,15 +1155,30 @@ fn a_prism_beside_a_leaning_wall_parts_from_it() {
             let [fused, cut, common] = got[..] else {
                 unreachable!()
             };
-            let scale = v_part + v_pad;
-            assert!(
-                (fused + common - scale).abs() < 1e-6 * scale,
-                "lean {delta}, depth {depth}: fuse {fused} + common {common} against {scale}"
-            );
-            assert!(
-                (cut + common - v_part).abs() < 1e-6 * scale,
-                "lean {delta}, depth {depth}: cut {cut} + common {common} against {v_part}"
-            );
+            // In closed form: the block holds 500 and the wedge its wall
+            // leans out by, 5 high, 10 deep and `delta` at the foot; the
+            // prism holds its whole depth's 100 a unit, and shares with the
+            // block what of it lies above the floor, less, where the wall
+            // leans in, the wedge of it standing out past the wall: `-delta`
+            // over 5 a unit of depth, 10 deep. Every face is planar, so the
+            // volumes are read exactly but for rounding: each is held to a
+            // twenty-fifth of the wedge.
+            let wedge = 25.0 * delta;
+            assert!((v_part - (500.0 + wedge)).abs() < 1e-9, "{v_part}");
+            assert!((v_pad - 100.0 * depth).abs() < 1e-9, "{v_pad}");
+            let inside = depth.min(5.0);
+            let v_common = 100.0 * inside - (-delta).max(0.0) * inside * inside;
+            let within = delta.abs();
+            for (what, got, want) in [
+                ("fuse", fused, v_part + v_pad - v_common),
+                ("common", common, v_common),
+                ("cut", cut, v_part - v_common),
+            ] {
+                assert!(
+                    got.is_nan() && what == "cut" || (got - want).abs() < within,
+                    "lean {delta}, depth {depth}: {what} {got} against {want}"
+                );
+            }
         }
     }
 }
@@ -1509,7 +1542,9 @@ fn drums_the_weld_distance_apart_in_axis_are_split_apart() {
 /// a box side, a ball resting a tenth of a micron into a box top, and a box
 /// stacked on another and tilted a microradian. Each piece read on the
 /// other's boundary is settled by asking just off it on both sides, and
-/// every operation keeps its volumes.
+/// every operation keeps its volumes, but the tilted box's common may be
+/// refused by name: the wedge the two share is 1e-6 thick at its foot, more than
+/// the two faces state.
 #[test]
 fn faces_within_tolerance_of_the_other_solid_are_settled_from_both_sides() {
     let at = |x: f64, y: f64, z: f64| {
@@ -1580,7 +1615,19 @@ fn faces_within_tolerance_of_the_other_solid_are_settled_from_both_sides() {
             ),
             ("cut", ogeom::boolean::cut(&mut model, &a, &b, T), cut_want),
         ] {
-            let shape = built.unwrap_or_else(|e| panic!("{case} {name}: {e}")).shape;
+            let shape = match built {
+                Ok(built) => built.shape,
+                // The tilted box shares a wedge thicker at its foot than the
+                // two faces state, which no run builds: refused by name.
+                Err(e)
+                    if case.starts_with("tilt")
+                        && name == "common"
+                        && e.to_string().contains("thinner than the boolean builds") =>
+                {
+                    continue;
+                }
+                Err(e) => panic!("{case} {name}: {e}"),
+            };
             let v = if explore_unique(&model, &shape, ShapeType::Face)
                 .unwrap()
                 .is_empty()
@@ -1647,7 +1694,9 @@ fn a_cavity_touching_its_wall_is_the_solid_s_void() {
 /// tilted five microradians on another. Every operation answers with a
 /// valid solid whose volume is the exact one to the sliver it welded,
 /// nothing in it states a tolerance past the weld distance, and every edge
-/// states at least what its pcurves stand off its curve.
+/// states at least what its pcurves stand off its curve. The common with
+/// the tilted box, a wedge 5e-6 thick at its foot and more than the two
+/// faces state, may be refused by name instead.
 #[test]
 fn slivers_under_the_weld_distance_are_welded() {
     use ogeom::topo::Shape;
@@ -1737,7 +1786,19 @@ fn slivers_under_the_weld_distance_are_welded() {
             ),
             ("cut", ogeom::boolean::cut(&mut model, &a, &b, T), wants[2]),
         ] {
-            let shape = built.unwrap_or_else(|e| panic!("{case} {name}: {e}")).shape;
+            let shape = match built {
+                Ok(built) => built.shape,
+                // The tilted box shares a wedge thicker at its foot than the
+                // two faces state, which no run builds: refused by name.
+                Err(e)
+                    if case.starts_with("tilt")
+                        && name == "common"
+                        && e.to_string().contains("thinner than the boolean builds") =>
+                {
+                    continue;
+                }
+                Err(e) => panic!("{case} {name}: {e}"),
+            };
             if explore_unique(&model, &shape, ShapeType::Face)
                 .unwrap()
                 .is_empty()

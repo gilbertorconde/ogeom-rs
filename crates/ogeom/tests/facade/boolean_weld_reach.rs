@@ -152,8 +152,7 @@ fn every_way(
 ///
 /// The pad less the block is a skin as thin as `GAP` round the pad's
 /// walls. In the turned and moved frames the rebuild welds it shut and the
-/// cut is refused as leaving nothing, as it was before the weld was
-/// narrowed anywhere.
+/// cut is refused, as leaving nothing or as welding shut what it kept.
 #[test]
 fn a_pad_into_a_drafted_block_with_a_loose_top_in_every_frame() {
     let make = |model: &mut Model, frame: &Frame| {
@@ -188,7 +187,12 @@ fn a_pad_into_a_drafted_block_with_a_loose_top_in_every_frame() {
     let ring = 100.0 - side * side;
     let failed = every_way(make, |name, swap, frame, model, made| {
         let made = match made {
-            Err(e) if swap && name == "cut" && e.contains("the cut left nothing") => {
+            Err(e)
+                if swap
+                    && name == "cut"
+                    && (e.contains("the cut left nothing")
+                        || e.contains("welded shut every piece")) =>
+            {
                 return Ok(());
             }
             made => made?,

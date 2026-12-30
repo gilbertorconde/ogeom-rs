@@ -267,3 +267,88 @@ fn a_slot_between_rows_of_holes_splits_the_face_and_keeps_every_hole() {
         "{volume} against {expected}"
     );
 }
+
+/// A plate `side` across and a unit thick, and a compound of `n` by `n`
+/// boxes 1 by 1 by 3 standing through it on a pitch of 2.5.
+fn plate_and_posts(model: &mut Model, n: u32) -> (ogeom::topo::Shape, ogeom::topo::Shape, f64) {
+    let side = 2.5 * f64::from(n) + 1.0;
+    let plate = ogeom::algo::make_box(model, Frame::WORLD, (side, side, 1.0), T)
+        .unwrap()
+        .shape;
+    let mut posts = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            let at = Point::new(1.0 + 2.5 * f64::from(i), 1.0 + 2.5 * f64::from(j), -1.0);
+            let frame = Frame::new(at, Direction::Z, Direction::X, T).unwrap();
+            posts.push(
+                ogeom::algo::make_box(model, frame, (1.0, 1.0, 3.0), T)
+                    .unwrap()
+                    .shape,
+            );
+        }
+    }
+    let posts = model.add_compound(&posts).unwrap();
+    (plate, posts, side * side - f64::from(n * n))
+}
+
+/// The faces each run at the confusion as given keeps are noted, with
+/// each kept piece's neighbours along its strands, for a wider run to
+/// answer for. The neighbours are looked up through the strands, so the
+/// lookups follow the pieces, not their square: a plate cut by a grid of
+/// posts makes a few lookups per piece whether the grid is 4 by 4 or 8 by
+/// 8, and four times the posts make no more than five times the lookups.
+#[test]
+fn the_kept_faces_are_noted_in_work_linear_in_the_pieces() {
+    let mut lookups = Vec::new();
+    for n in [4, 8] {
+        let mut model = Model::new();
+        let (plate, posts, want) = plate_and_posts(&mut model, n);
+        let (made, work) =
+            ogeom_bool::work::counted(|| ogeom::boolean::cut(&mut model, &plate, &posts, T));
+        let made = made.unwrap();
+        let got = volume_properties(&model, &made.shape, Deflection::default(), T)
+            .unwrap()
+            .mass;
+        assert!((got - want).abs() < 1e-9, "{n} by {n}: {got} where {want}");
+        assert!(work.strand_pairs > 0, "{n} by {n}: no kept face noted");
+        assert!(
+            work.strand_pairs <= 8 * work.pieces,
+            "{n} by {n}: {} lookups for {} pieces",
+            work.strand_pairs,
+            work.pieces
+        );
+        lookups.push(work.strand_pairs);
+    }
+    assert!(
+        lookups[1] <= 5 * lookups[0],
+        "four times the posts, {lookups:?} lookups"
+    );
+}
+
+/// A run that takes two features for one only within what they state may
+/// still build edges on a marched section, each stating how far that
+/// section's curve may sit from the true intersection. Those edges weld
+/// nothing, so the run's result is taken and no second run is made: two
+/// crossed cylinders, whose one section is marched, gather their six faces
+/// once.
+#[test]
+fn a_marched_section_s_edges_do_not_send_the_boolean_round_again() {
+    let mut model = Model::new();
+    let upright = ogeom::algo::make_cylinder(&mut model, Frame::WORLD, 1.0, 4.0, T)
+        .unwrap()
+        .shape;
+    let frame = Frame::new(Point::new(-2.0, 0.0, 2.0), Direction::X, Direction::Y, T).unwrap();
+    let across = ogeom::algo::make_cylinder(&mut model, frame, 0.6, 4.0, T)
+        .unwrap()
+        .shape;
+    let (made, work) =
+        ogeom_bool::work::counted(|| ogeom::boolean::fuse(&mut model, &upright, &across, T));
+    let made = made.unwrap();
+    assert!(check(&model, &made.shape, T).unwrap().is_valid());
+    assert!(
+        work.widest_section > 2.0 * T.confusion(),
+        "the section states {}",
+        work.widest_section
+    );
+    assert_eq!(work.faces_gathered, 6, "{work:?}");
+}

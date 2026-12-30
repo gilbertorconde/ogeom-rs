@@ -61,6 +61,7 @@ mod fuse_all;
 mod gather;
 mod general_fuse;
 mod half_space;
+mod lost;
 mod pieces;
 mod rebuild;
 mod seam_join;
@@ -722,7 +723,7 @@ pub fn fuse(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomRe
     }
     let built = noting_held(model, |model| {
         ball_chart::with_poles_clear(model, a, b, tol, |model, a, b| {
-            settled(model, tol, |model, tol| fuse_once(model, a, b, tol))
+            settled(model, tol, [a, b], |model, tol| fuse_once(model, a, b, tol))
         })
     })?;
     sub_shapes::with_sub_shapes(model, [a, b], built, tol)
@@ -770,16 +771,215 @@ fn fuse_once(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomR
     Ok(after_bake(bake, or_nested(model, built, a, b, true, tol)?))
 }
 
-/// Which of two solids lies within the other, where one does: every sample
-/// of the inner one's boundary in or on the outer, none of the outer's
-/// strictly inside the inner. `Some(true)` for `b` within `a`, `Some(false)`
-/// for `a` within `b`.
+/// Whether `piece` is read in or out at a probe beside a face of the other
+/// solid that no section found cutting it, at `tol`.
+///
+/// Two surfaces crossing within the confusion of a touch are read as
+/// touching: the crossing bounds no piece, and a piece read in or out at a
+/// probe that near the other solid's face may lie on both sides of it.
+/// Near is within twice the confusion of the face's surface, the reach of
+/// the touch and as much again for where the touch is placed on it, or
+/// twice what the two faces state together where that is more (a face
+/// stands off its surface by what it states, so a crossing that shallow
+/// may be read as a touch), and within as much of the box the model keeps
+/// for the face, which holds every point of it to within the confusion,
+/// allowed for: the surface's closed-form distance is no more than the
+/// face's, and a probe that far off the box is that far off every point of
+/// the face. A probe beside the surface but past the face's rim, over open
+/// space, is not beside the face. A face whose box cannot be read counts as
+/// near. Where a section of the two faces was found and cut the piece, they
+/// were read as crossing, not touching, and the section bounds the pieces
+/// of both: a strip as thin as the confusion beside a face it was cut off
+/// along is read as it is. A piece that is its whole face was cut by
+/// nothing, so a section found there bounds none of it: it is read beside
+/// the face as though none were found (a ball's one piece, read at a probe
+/// at its pole over a box face the pole dips into by what the face
+/// states).
+fn read_beside(
+    model: &Model,
+    fused: &pieces::GeneralFused,
+    piece: &pieces::FacePiece,
+    tol: Tolerances,
+) -> bool {
+    let (own, other) = if piece.from_a {
+        (&fused.a, &fused.b)
+    } else {
+        (&fused.b, &fused.a)
+    };
+    let stated_own = own.faces.get(piece.face).map_or(0.0, |f| f.tolerance);
+    let crossed = |k: usize| {
+        fused.sections.iter().any(|s| {
+            if piece.from_a {
+                (s.face_a, s.face_b) == (piece.face, k)
+            } else {
+                (s.face_a, s.face_b) == (k, piece.face)
+            }
+        })
+    };
+    matches!(piece.state, PieceState::In | PieceState::Out)
+        && other.faces.iter().enumerate().any(|(k, face)| {
+            let reach = 2.0 * tol.confusion().max(stated_own + face.tolerance);
+            pieces::clear_of(&face.surface, piece.probe).is_some_and(|d| d <= reach)
+                && ogeom_algo::face_bounds(model, &face.face).map_or(true, |kept| {
+                    kept.distance_to(piece.probe) <= reach + tol.confusion()
+                })
+                && (piece.whole || !crossed(k))
+        })
+}
+
+/// The surface `face` stands on, placed as the face is, where it can be
+/// read.
+fn placed_surface(model: &Model, face: &Shape, tol: Tolerances) -> Option<SurfaceGeometry> {
+    let data = model.node(face)?.data().as_face()?;
+    let stored = model.geometry().surface(data.surface)?;
+    let placement = face.transform(model.datums()).ok()?;
+    stored.transformed(&placement, tol).ok()
+}
+
+/// Which of two solids lies within the other, where that is shown:
+/// `Some(true)` for `b` within `a`, `Some(false)` for `a` within `b`.
 ///
 /// Asked only once the general boolean has refused: boundaries that run
 /// along each other within their tolerances (a pad sketched on a converted
 /// part's own outline, its sides chords of the part's walls) defeat the
-/// arrangement, and a solid within the other is what they usually are.
+/// rebuild, and a solid within the other is what they usually are. It is
+/// shown by the general fuse's own pieces: each is bounded by every
+/// crossing of the two boundaries, so it lies on one side of the other
+/// solid's boundary throughout, and the pieces read at the tolerance as
+/// given, or where that refuses, at the loosest the solids state (not in
+/// the run taking features for one only within what they state, which
+/// that reading would take for one within the loosest anywhere). The
+/// inner solid's pieces all lie in or on the outer one with their
+/// material on the same side, and none of the outer's lies inside the
+/// inner. Where neither reading is made, nothing is shown.
 fn nested(model: &Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomResult<Option<bool>> {
+    let mut loosest = tol.confusion();
+    for shape in [a, b] {
+        for kind in [ShapeType::Edge, ShapeType::Vertex] {
+            for sub in explore_unique(model, shape, kind)? {
+                let stated = match model.node(&sub).map(|n| n.data()) {
+                    Some(NodeData::Edge(d)) => d.tolerance.get(),
+                    Some(NodeData::Vertex(d)) => d.tolerance.get(),
+                    _ => continue,
+                };
+                loosest = loosest.max(stated);
+            }
+        }
+    }
+    // A solid lies within the other only where each of its vertices does,
+    // to within what the vertex states. The readings below classify
+    // against a boundary within a band of ten thousand of their
+    // confusions, at most the loosest the solids state: where a vertex of
+    // each stands farther than that and its own tolerance out of the
+    // other, no reading shows either within the other, and no fuse is run;
+    // where one of them does, the fuse's reading of that one within the
+    // other is not taken.
+    // Out of the other's box, which holds all of it, is out of it; a vertex
+    // within the box is asked of the other's boundary where that is one
+    // solid, prepared at that band, which reads a point within the band of
+    // it as on it.
+    let reach = loosest.max(tol.confusion()) * 1e4 + tol.confusion();
+    let may_lie_within = |inner: &Shape, outer: &Shape| -> OgeomResult<bool> {
+        let bounds = ogeom_algo::shape_bounds(model, outer, tol)?;
+        let mut within_box = Vec::new();
+        for vertex in explore_unique(model, inner, ShapeType::Vertex)? {
+            let Some(data) = model.node(&vertex).and_then(|n| n.data().as_vertex()) else {
+                continue;
+            };
+            let at = vertex.transform(model.datums())?.apply(data.point);
+            if bounds.distance_to(at) > data.tolerance.get() + reach {
+                return Ok(false);
+            }
+            within_box.push(at);
+        }
+        // A band as wide as the box reads every point the box let through
+        // as on the boundary: the boundary is not prepared to say so.
+        if reach >= bounds.diagonal() {
+            return Ok(true);
+        }
+        let solids = explore_unique(model, outer, ShapeType::Solid)?;
+        let [outer] = solids.as_slice() else {
+            return Ok(true);
+        };
+        #[cfg(feature = "test-hooks")]
+        work::add(|w| w.nesting_boundaries += 1);
+        let boundary = match ogeom_algo::SolidBoundary::of(model, outer, reach + loosest, tol) {
+            Ok(boundary) => boundary,
+            Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
+            Err(_) => return Ok(true),
+        };
+        for at in within_box {
+            if let Ok(ogeom_algo::Containment::Out) = boundary.holds(model, at, tol) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let a_may = may_lie_within(a, b)?;
+    let b_may = may_lie_within(b, a)?;
+    if !a_may && !b_may {
+        return Ok(None);
+    }
+    let mut fused = general_fuse_classified(model, a, b, None, None, tol);
+    if let Err(ogeom_core::OgeomError::Cancelled) = fused {
+        return Err(ogeom_core::OgeomError::Cancelled);
+    }
+    let mut read_at = tol;
+    if fused.is_err() && loosest > tol.confusion() && !pieces::stated() {
+        read_at = fuzzed(loosest, tol)?;
+        fused = general_fuse_classified(model, a, b, None, None, read_at);
+    }
+    let fused = match fused {
+        Ok(fused) => fused,
+        Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    // Read at a confusion wider than the boolean was given (the loosest
+    // the solids state, or a retry's), two surfaces crossing within that
+    // of a touch are read as touching (a ball's pole a micron into a box
+    // is a crossing round a cap, read as the touch at the pole). Such a
+    // reading shows nothing where a piece is read at a probe that near a
+    // face of the other solid (see `read_beside`).
+    if (read_at.confusion() > tol.confusion() || pieces::wider(read_at))
+        && fused
+            .pieces
+            .iter()
+            .any(|p| read_beside(model, &fused, p, read_at))
+    {
+        return Ok(None);
+    }
+    let within = |inner_from_a: bool| {
+        fused.pieces.iter().all(|p| {
+            if p.from_a == inner_from_a {
+                matches!(p.state, PieceState::In | PieceState::OnAligned)
+            } else {
+                matches!(p.state, PieceState::Out | PieceState::OnAligned)
+            }
+        })
+    };
+    // A vertex standing out of the other past what it states shows the
+    // reading wrong, whatever the pieces read.
+    let shown = if b_may && within(false) && !stands_out(model, b, a, tol)? {
+        Some(true)
+    } else if a_may && within(true) && !stands_out(model, a, b, tol)? {
+        Some(false)
+    } else {
+        None
+    };
+    Ok(shown)
+}
+
+/// Which of two solids lies within the other as their boundaries' samples
+/// read: every sample of the inner one's boundary in or on the outer and
+/// one strictly inside it, none of the outer's strictly inside the inner. `Some(true)` for `b` within
+/// `a`, `Some(false)` for `a` within `b`. A reading, not a proof: the union
+/// and the intersection fall back on it where [`nested`] shows nothing.
+fn sampled_nested(
+    model: &Model,
+    a: &Shape,
+    b: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Option<bool>> {
     sampled_relation(model, a, b, Relation::Nested, tol)
 }
 
@@ -799,7 +999,7 @@ fn apart(model: &Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomResult<bo
 /// What [`sampled_relation`] reads of two boundaries.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Relation {
-    /// Which solid lies within the other, as [`nested`] answers.
+    /// Which solid lies within the other, as [`sampled_nested`] reads.
     Nested,
     /// Whether neither boundary enters the other solid: `Some(true)` when
     /// none does.
@@ -916,12 +1116,22 @@ fn sampled_relation(
     if relation == Relation::Covered {
         return Ok(Some(all_read(&on_a, &of_b, &|c| c != Containment::Out)?));
     }
+    // A boundary every sample of which reads on the other shows no side
+    // of it: a box standing a hair inside another's void reads on its
+    // walls throughout, as one standing a hair inside the other would. So
+    // the inner one must also stand strictly inside the outer somewhere.
     let within = |inner: &[Point],
                   outer_boundary: &ogeom_algo::SolidBoundary,
                   outer: &[Point],
                   inner_boundary: &ogeom_algo::SolidBoundary|
      -> OgeomResult<bool> {
-        Ok(all_read(inner, outer_boundary, &|c| c != Containment::Out)?
+        let inside = std::cell::Cell::new(false);
+        let in_or_on = |c: Containment| {
+            inside.set(inside.get() || c == Containment::In);
+            c != Containment::Out
+        };
+        Ok(all_read(inner, outer_boundary, &in_or_on)?
+            && inside.get()
             && all_read(outer, inner_boundary, &|c| c != Containment::In)?)
     };
     if within(&on_b, &of_a, &on_a, &of_b)? && !pokes_out(model, b, a, &of_a, tol)? {
@@ -1070,7 +1280,8 @@ fn pokes_out(
 }
 
 /// A boolean's result, or where the general boolean refused and one solid
-/// lies within the other, the answer that nesting gives: the outer one for
+/// lies within the other (as [`nested`] shows it or, where that shows
+/// nothing, [`sampled_nested`] reads it), the answer that nesting gives: the outer one for
 /// a union (`outer` true), the inner one for an intersection. The solid
 /// returned is that argument itself, the other's faces deleted.
 fn or_nested(
@@ -1086,9 +1297,22 @@ fn or_nested(
         Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
             return Err(e);
         }
+        Err(e) if welded_shut(&e) => return Err(e),
         Err(e) => e,
     };
-    let Some(b_in_a) = nested(model, a, b, tol)? else {
+    // The run taking two features for one only within what they state
+    // reads the nesting from pieces at the confusion as given alone (see
+    // `nested`), not from samples.
+    let shown = match nested(model, a, b, tol)? {
+        Some(b_in_a) => Some(b_in_a),
+        None if pieces::stated() => None,
+        None => match sampled_nested(model, a, b, tol)? {
+            Some(true) if stands_out(model, b, a, tol)? => None,
+            Some(false) if stands_out(model, a, b, tol)? => None,
+            shown => shown,
+        },
+    };
+    let Some(b_in_a) = shown else {
         return Err(refusal);
     };
     // For the union the container stands. For the intersection, what it
@@ -1099,6 +1323,59 @@ fn or_nested(
         history.delete(&face);
     }
     Ok(Built::new(kept.clone(), history))
+}
+
+/// Whether a vertex of `inner` lies out of every solid of `outer` by more
+/// than it states and a confusion, and by more than the loosest tolerance
+/// each solid's faces state, summed: a layer no thicker than that may go,
+/// and one thicker shows `inner` not within `outer`. Out is read exactly:
+/// against the true surfaces, within that of a face read as on it, and
+/// within the ring chord of a trim too. A boundary that cannot be prepared,
+/// or a point no ray settles, shows nothing.
+fn stands_out(model: &Model, inner: &Shape, outer: &Shape, tol: Tolerances) -> OgeomResult<bool> {
+    let mut summed = 0.0;
+    for shape in [inner, outer] {
+        let mut loosest = tol.confusion();
+        for face in explore_unique(model, shape, ShapeType::Face)? {
+            if let Some(NodeData::Face(d)) = model.node(&face).map(|n| n.data()) {
+                loosest = loosest.max(d.tolerance.get());
+            }
+        }
+        summed += loosest;
+    }
+    let mut boundaries = Vec::new();
+    for solid in explore_unique(model, outer, ShapeType::Solid)? {
+        match ogeom_algo::SolidBoundary::of(model, &solid, tol.confusion() * 1e4, tol) {
+            Ok(boundary) => boundaries.push(boundary),
+            Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
+            Err(_) => return Ok(false),
+        }
+    }
+    if boundaries.is_empty() {
+        return Ok(false);
+    }
+    for vertex in explore_unique(model, inner, ShapeType::Vertex)? {
+        let Some(data) = model.node(&vertex).and_then(|n| n.data().as_vertex()) else {
+            continue;
+        };
+        let at = vertex.transform(model.datums())?.apply(data.point);
+        let read = fuzzed((data.tolerance.get() + tol.confusion()).max(summed), tol)?;
+        let mut out = true;
+        for boundary in &boundaries {
+            match boundary.holds(model, at, read) {
+                Ok(ogeom_algo::Containment::Out) => {}
+                Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
+                _ => {
+                    out = false;
+                    break;
+                }
+            }
+        }
+        if out {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The intersection of two solids.
@@ -1130,7 +1407,9 @@ pub fn common(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> Ogeom
         (false, false) => {
             let built = noting_held(model, |model| {
                 ball_chart::with_poles_clear(model, a, b, tol, |model, a, b| {
-                    settled(model, tol, |model, tol| common_once(model, a, b, tol))
+                    settled(model, tol, [a, b], |model, tol| {
+                        common_once(model, a, b, tol)
+                    })
                 })
             })?;
             sub_shapes::with_sub_shapes(model, [a, b], built, tol)
@@ -1164,6 +1443,48 @@ fn common_once(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> Ogeo
     Ok(after_bake(bake, or_nested(model, built, a, b, false, tol)?))
 }
 
+/// The refusal of a run whose rebuild left nothing of the pieces it kept.
+const WELDED_SHUT: &str = "the rebuild welded shut every piece the operation kept: a layer thinner than \
+     the weld and thicker than the tolerances its faces state";
+
+/// The refusal of a run at a wider confusion that keeps a piece read in
+/// or out within that of the other solid's surface.
+const MARGINAL_READ: &str = "a run at a wider confusion read a piece in or out at a probe \
+     within that of the other solid's surface, where a crossing it read as a touch may cut it";
+
+/// The refusal of a run welding past what features state whose rebuild
+/// left nothing of the pieces it kept of a face.
+const WELDED_FACE: &str = "the rebuild welded shut every piece the operation kept of a face: a \
+     layer thinner than the weld and thicker than the tolerances its faces state";
+
+thread_local! {
+    /// Whether a run of [`fused_and_assembled`] on this thread kept a
+    /// piece, since the last began: a piece of the first solid out of the
+    /// second, or of the second within the first, which no first solid
+    /// lying within the second has.
+    static KEPT_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether any run on this thread kept a piece since [`take_kept`] last
+    /// read it.
+    static KEPT_SINCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a run of [`fused_and_assembled`] on this thread kept a piece
+/// since this was last asked, and from now none has.
+pub(crate) fn take_kept() -> bool {
+    KEPT_SINCE.replace(false)
+}
+
+/// Marks a piece kept on this thread, where `kept`, for [`take_kept`].
+pub(crate) fn mark_kept(kept: bool) {
+    KEPT_SINCE.set(KEPT_SINCE.get() || kept);
+}
+
+/// Whether `e` is [`WELDED_SHUT`]: the operands are not nested, whatever
+/// their samples read, since a kept piece stands clear of the other solid.
+fn welded_shut(e: &ogeom_core::OgeomError) -> bool {
+    matches!(e, ogeom_core::OgeomError::NotDone(ogeom_core::Cause::Static(m)) if *m == WELDED_SHUT)
+}
+
 /// Two solids fused generally and the pieces `keep` takes assembled, each
 /// with whether it is turned over; `keep_aside` says, per solid, whether
 /// its faces outside the other are kept.
@@ -1179,15 +1500,192 @@ fn fused_and_assembled(
     tol: Tolerances,
     keep: impl Fn(&FacePiece) -> Option<bool>,
 ) -> OgeomResult<Built> {
+    KEPT_ANY.set(false);
     let run = |model: &mut Model, aside: Option<&[aside::Aside; 2]>, apart: Option<&KeptApart>| {
+        // What the run whose result is returned reads, not an earlier one.
+        pieces::MAY_BE_FLAT.set(true);
+        pieces::CLEAR_FACES.take();
         let fused = general_fuse_classified(model, a, b, aside, apart, tol)?;
+        if pieces::stated() {
+            if let Some(so_far) = pieces::FEATURES_STATE.get() {
+                let mut most = fused
+                    .sections
+                    .iter()
+                    .map(|s| s.tolerance)
+                    .fold(so_far, f64::max);
+                let gathered = fused.a.faces.iter().chain(&fused.b.faces).map(|f| &f.face);
+                for loosest in pieces::loosest_under(model, gathered)? {
+                    most = most.max(loosest);
+                }
+                pieces::FEATURES_STATE.set(Some(most));
+            }
+            pieces::GATHERED.with_borrow_mut(|gathered| {
+                gathered.extend(
+                    fused
+                        .a
+                        .faces
+                        .iter()
+                        .chain(&fused.b.faces)
+                        .map(|f| f.face.clone()),
+                );
+            });
+        }
         let kept: Vec<(usize, bool)> = fused
             .pieces
             .iter()
             .enumerate()
             .filter_map(|(i, p)| keep(p).map(|flip| (i, flip)))
             .collect();
-        assemble_result(model, &fused, &kept, keep_aside, a, b, tol)
+        KEPT_ANY.set(KEPT_ANY.get() || !kept.is_empty());
+        KEPT_SINCE.set(KEPT_SINCE.get() || !kept.is_empty());
+        // A run at a wider confusion reads two surfaces crossing within
+        // that as touching (see `read_beside`): keeping whole a piece read
+        // beside the other solid's face keeps what the crossing would have
+        // cut away (a ball's pole a micron into a box, kept as the whole
+        // ball for their intersection).
+        if pieces::wider(tol)
+            && kept
+                .iter()
+                .any(|&(i, _)| read_beside(model, &fused, &fused.pieces[i], tol))
+        {
+            return Err(ogeom_core::OgeomError::NotDone(ogeom_core::Cause::Static(
+                MARGINAL_READ,
+            )));
+        }
+        let built = assemble_result(model, &fused, &kept, keep_aside, a, b, tol)?;
+        // A piece is kept where it reads clear of the other solid by more
+        // than either states at its probe. Every one of them gone from the
+        // result is not an answer, in any run: corners welded within what
+        // they state may still bound a layer thicker than that between
+        // them, as a wedge's thick end is. Where the layer lies within the
+        // sum of what its faces state, the run at that sum gives the empty
+        // result (see `pieces::at_summed`).
+        if !kept.is_empty() && holds_nothing(model, &built.shape)? {
+            return Err(ogeom_core::OgeomError::NotDone(ogeom_core::Cause::Static(
+                WELDED_SHUT,
+            )));
+        }
+        // A run welding past what features state (the fixed welds, a wider
+        // confusion) that welds a face's every kept piece shut closes a
+        // layer thicker than what its faces state: not an answer, unless
+        // what the face bounds is stated away (see `lost`). A run welding
+        // only within what features state drops a piece whole only where
+        // its corners lie within that. A run at a wider confusion answers
+        // as well for the faces the runs at the confusion as given kept a
+        // piece of: it may read a layer they kept as one surface and keep
+        // no piece of its face at all.
+        if pieces::at_given(tol) && !kept.is_empty() {
+            lost::note_kept_faces(&fused, &kept, tol)?;
+        }
+        let lost = !pieces::stated()
+            && (!kept.is_empty()
+                && lost::lost_a_kept_face(model, &fused, &kept, &built, pieces::summed(tol), tol)?
+                || pieces::wider(tol)
+                    && lost::lost_a_face_kept_as_given(
+                        model,
+                        &fused,
+                        &built,
+                        pieces::summed(tol),
+                        tol,
+                    )?);
+        if lost {
+            pieces::FACE_WELDED.set(true);
+            return Err(ogeom_core::OgeomError::NotDone(ogeom_core::Cause::Static(
+                WELDED_FACE,
+            )));
+        }
+        // In a run that welds only within what features state, a kept piece
+        // whose probe stands farther than the sum of what the two sides
+        // state from every other face of either solid has no other face
+        // within that of its probe (see `pieces::MAY_BE_FLAT` for what that
+        // shows and what it does not). A face is that far where its
+        // surface's closed-form distance is, which is no more than the
+        // face's, or the box the model keeps for it, which holds every point
+        // of it to within the confusion, stands farther by a confusion more.
+        // The faces set aside count as the gathered ones do.
+        if pieces::stated() {
+            let reach = pieces::summed(tol);
+            let far = |bounds: &ogeom_math::Aabb, p: Point| {
+                bounds.distance_to(p) > reach + tol.confusion()
+            };
+            let off = |surface: &SurfaceGeometry, p: Point| {
+                pieces::clear_of(surface, p).is_some_and(|d| d > reach)
+            };
+            // Each face set aside with its box and, read the first time a
+            // probe comes within it, its surface.
+            let set_aside: Vec<_> = aside
+                .iter()
+                .flat_map(|aside| aside.iter())
+                .flat_map(|aside| aside.faces.iter())
+                .map(|(face, _)| {
+                    (
+                        face,
+                        ogeom_algo::face_bounds(model, face).ok(),
+                        std::cell::OnceCell::new(),
+                    )
+                })
+                .collect();
+            let beyond_aside = |(face, bounds, surface): &(
+                &Shape,
+                Option<ogeom_math::Aabb>,
+                std::cell::OnceCell<Option<SurfaceGeometry>>,
+            ),
+                                p: Point| {
+                bounds.as_ref().is_some_and(|b| far(b, p))
+                    || surface
+                        .get_or_init(|| placed_surface(model, face, tol))
+                        .as_ref()
+                        .is_some_and(|surface| off(surface, p))
+            };
+            let clear_at = |i: usize| {
+                let piece = &fused.pieces[i];
+                let (own, other) = if piece.from_a {
+                    (&fused.a, &fused.b)
+                } else {
+                    (&fused.b, &fused.a)
+                };
+                let clear = |face: &GFace| {
+                    off(&face.surface, piece.probe)
+                        || ogeom_algo::face_bounds(model, &face.face)
+                            .is_ok_and(|b| far(&b, piece.probe))
+                };
+                other.faces.iter().all(clear)
+                    && own
+                        .faces
+                        .iter()
+                        .enumerate()
+                        .all(|(fi, face)| fi == piece.face || clear(face))
+                    && set_aside.iter().all(|face| beyond_aside(face, piece.probe))
+            };
+            // Each face of the solids, by whether every piece of it kept is
+            // clear: a solid every face of which is an image of such a face
+            // is read as a run whose every piece is clear.
+            let mut faces: ogeom_core::FastMap<(bool, usize), bool> =
+                ogeom_core::FastMap::default();
+            for &(i, _) in &kept {
+                let piece = &fused.pieces[i];
+                let clear = faces.entry((piece.from_a, piece.face)).or_insert(true);
+                *clear = *clear && clear_at(i);
+            }
+            if faces.values().all(|&clear| clear) {
+                pieces::MAY_BE_FLAT.set(false);
+            } else {
+                pieces::CLEAR_FACES.set(
+                    faces
+                        .iter()
+                        .filter(|&(_, &clear)| clear)
+                        .map(|(&(from_a, face), _)| {
+                            if from_a {
+                                fused.a.faces[face].face.clone()
+                            } else {
+                                fused.b.faces[face].face.clone()
+                            }
+                        })
+                        .collect(),
+                );
+            }
+        }
+        Ok(built)
     };
     // A crossing the fill kept apart from a corner is checked in the
     // result: where the rebuild folded it into the corner's vertex anyway,
@@ -1333,7 +1831,7 @@ fn folded_apart(
 
 /// Whether a boolean's result has no face: an empty compound, or one of
 /// empty shells.
-fn holds_nothing(model: &Model, shape: &Shape) -> OgeomResult<bool> {
+pub(crate) fn holds_nothing(model: &Model, shape: &Shape) -> OgeomResult<bool> {
     // Down from the shape until the first face, which settles it.
     let mut stack = vec![shape.clone()];
     while let Some(at) = stack.pop() {
@@ -1378,7 +1876,7 @@ pub fn cut(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomRes
     }
     let built = noting_held(model, |model| {
         ball_chart::with_poles_clear(model, a, b, tol, |model, a, b| {
-            settled(model, tol, |model, tol| cut_once(model, a, b, tol))
+            settled(model, tol, [a, b], |model, tol| cut_once(model, a, b, tol))
         })
     })?;
     sub_shapes::with_sub_shapes(model, [a, b], built, tol)
@@ -1429,7 +1927,7 @@ pub fn cut_seated(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> O
                 Ok(None) | Err(_) => {}
             }
             let rest = |model: &mut Model, a: &Shape, b: &Shape| {
-                settled(model, tol, |model, tol| cut_once(model, a, b, tol))
+                settled(model, tol, [a, b], |model, tol| cut_once(model, a, b, tol))
             };
             match seated::rings_first(model, a, b, false, tol, rest) {
                 Ok(Some(built)) => return Ok(built),
@@ -1440,7 +1938,7 @@ pub fn cut_seated(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> O
                 }
                 Ok(None) | Err(_) => {}
             }
-            settled(model, tol, |model, tol| cut_once(model, a, b, tol))
+            settled(model, tol, [a, b], |model, tol| cut_once(model, a, b, tol))
         })
     })?;
     sub_shapes::with_sub_shapes(model, [a, b], built, tol)
@@ -1487,7 +1985,7 @@ pub fn fuse_seated(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> 
                 Ok(None) | Err(_) => {}
             }
             let rest = |model: &mut Model, a: &Shape, b: &Shape| {
-                settled(model, tol, |model, tol| fuse_once(model, a, b, tol))
+                settled(model, tol, [a, b], |model, tol| fuse_once(model, a, b, tol))
             };
             match seated::rings_first(model, a, b, true, tol, rest) {
                 Ok(Some(built)) => return Ok(built),
@@ -1498,7 +1996,7 @@ pub fn fuse_seated(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> 
                 }
                 Ok(None) | Err(_) => {}
             }
-            settled(model, tol, |model, tol| fuse_once(model, a, b, tol))
+            settled(model, tol, [a, b], |model, tol| fuse_once(model, a, b, tol))
         })
     })?;
     sub_shapes::with_sub_shapes(model, [a, b], built, tol)
@@ -1521,7 +2019,7 @@ fn trimmed_sheet(
     }
     trim_sheet_edges(model, sheet, tol)?;
     let built = noting_held(model, |model| {
-        settled(model, tol, |model, tol| {
+        settled(model, tol, [sheet, tool], |model, tol| {
             let tool = &resolved_half_space(model, tool, sheet, tol)?;
             let (sheet, tool, bake) = &baked_pair(model, sheet, tool, tol)?;
             let fused = general_fuse_as(model, sheet, tool, Operands::SheetBySolid, None, tol)?;
@@ -1589,7 +2087,7 @@ pub fn split_sheet(
         trim_sheet_edges(model, shape, tol)?;
     }
     let built = noting_held(model, |model| {
-        settled(model, tol, |model, tol| {
+        settled(model, tol, [sheet, by], |model, tol| {
             let (sheet, by, bake) = &baked_pair(model, sheet, by, tol)?;
             let fused = general_fuse_as(model, sheet, by, Operands::SheetBySheet, None, tol)?;
             let kept: Vec<usize> = (0..fused.pieces.len()).collect();
@@ -1637,6 +2135,7 @@ fn cut_once(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomRe
         Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
             return Err(e);
         }
+        Err(e) if welded_shut(&e) || KEPT_ANY.get() => return Err(e),
         Err(e) => e,
     };
     // A solid lying within the tool, whatever contact their boundaries

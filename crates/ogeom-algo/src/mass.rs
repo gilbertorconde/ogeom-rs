@@ -760,6 +760,7 @@ fn exact_volume_properties(
     // which the probe can settle is left to the mesh, and so is any face
     // facing in that `turning` does not turn.
     let mut turned: ogeom_core::FastSet<Occurrence> = ogeom_core::FastSet::default();
+    let mut by_volumes: Option<Vec<SolidShells>> = None;
     if !flags.sets.is_empty() {
         // A band whose region its edges' senses chose between the two its
         // rims bound (a torus's, see `mass_chart`) stands in the walks as
@@ -779,8 +780,18 @@ fn exact_volume_properties(
         {
             return Ok(None);
         }
-        let Some(inward) = sets_facing_in(model, shape, &flags.sets, tol)? else {
-            return Ok(None);
+        let inward = match sets_facing_in(model, shape, &flags.sets, tol)? {
+            Some(inward) => inward,
+            None => {
+                // No face of some set settles it: the sets are turned by
+                // their closed-form volumes below, where each is a whole
+                // shell of a solid, or else left to the mesh.
+                let Some(shells) = shells_as_sets(model, shape, &flags.sets)? else {
+                    return Ok(None);
+                };
+                by_volumes = Some(shells);
+                Vec::new()
+            }
         };
         let shells = match turning {
             Turning::Probed => Vec::new(),
@@ -811,18 +822,6 @@ fn exact_volume_properties(
     {
         return Ok(None);
     }
-    let sign: Vec<f64> = region_of
-        .iter()
-        .map(|&at| {
-            let face = &faces[at];
-            if turned.contains(&(face.node(), face.location().clone())) {
-                -1.0
-            } else {
-                1.0
-            }
-        })
-        .collect();
-
     let reference = reference_point(&exact, tol)?;
     // Where integrals are kept, each region is known by its face's content,
     // its place among the face's regions, and the reference.
@@ -890,6 +889,37 @@ fn exact_volume_properties(
         .collect();
     meshed.sort_unstable();
     meshed.dedup();
+    if let Some(solids) = by_volumes {
+        // Every face of the sets in closed form, or the volumes that turn
+        // them are not known.
+        if !meshed.is_empty() {
+            return Ok(None);
+        }
+        let Some(facing_in) = shells_turned_by_volume(
+            model,
+            &faces,
+            &region_of,
+            &settled,
+            &flags.sets,
+            &solids,
+            tol,
+        )?
+        else {
+            return Ok(None);
+        };
+        turned.extend(facing_in);
+    }
+    let sign: Vec<f64> = region_of
+        .iter()
+        .map(|&at| {
+            let face = &faces[at];
+            if turned.contains(&(face.node(), face.location().clone())) {
+                -1.0
+            } else {
+                1.0
+            }
+        })
+        .collect();
     let mut total = Moments::zero();
     for (i, found) in settled.iter().enumerate() {
         if let Some(sums) = found
@@ -2212,6 +2242,174 @@ fn sets_facing_in(
     }
 }
 
+/// A solid with several shells, each as the set of [`Flags::sets`] that
+/// is its faces, and the shell.
+struct SolidShells(Vec<(usize, Shape)>);
+
+/// The solids of `shape`, each with its shells, where every set of `sets`
+/// is the faces of one whole closed shell of a solid with several shells
+/// and every shell of those is a set; `None` otherwise.
+///
+/// A set that is only part of a shell, such as a face the walks set aside
+/// or never read, which stands in a set of its own, is not turned by its
+/// shell's volume: a face turned against its shell there would follow the
+/// shell rather than be found by the probe.
+fn shells_as_sets(
+    model: &Model,
+    shape: &Shape,
+    sets: &[Vec<(Shape, bool)>],
+) -> OgeomResult<Option<Vec<SolidShells>>> {
+    let key = |f: &Shape| (f.node(), f.location().clone());
+    let mut set_of: ogeom_core::FastMap<Occurrence, usize> = ogeom_core::FastMap::default();
+    for (at, set) in sets.iter().enumerate() {
+        for (face, _) in set {
+            set_of.insert(key(face), at);
+        }
+    }
+    let mut taken = vec![false; sets.len()];
+    let mut out = Vec::new();
+    for solid in explore(model, shape, Filter::OfType(ShapeType::Solid))? {
+        let mut shells = Vec::new();
+        for shell in explore(model, &solid, Filter::OfType(ShapeType::Shell))? {
+            let faces = explore(model, &shell, Filter::OfType(ShapeType::Face))?;
+            let Some(&at) = faces.first().and_then(|f| set_of.get(&key(f))) else {
+                return Ok(None);
+            };
+            let distinct: ogeom_core::FastSet<Occurrence> = faces.iter().map(key).collect();
+            if taken[at]
+                || sets[at].len() != distinct.len()
+                || faces.iter().any(|f| set_of.get(&key(f)) != Some(&at))
+                || !crate::is_shell_closed(model, &shell)?
+            {
+                return Ok(None);
+            }
+            taken[at] = true;
+            shells.push((at, shell));
+        }
+        if shells.len() == 1 {
+            return Ok(None);
+        }
+        if !shells.is_empty() {
+            out.push(SolidShells(shells));
+        }
+    }
+    Ok(taken.iter().all(|&t| t).then_some(out))
+}
+
+/// The faces to turn over so that each solid of `solids` bounds the
+/// region inside its outer shell less its voids, read from the volumes
+/// the closed forms give each shell; `None` where that is not shown.
+///
+/// Each set's flux, its faces turned as its first, is plus or minus the
+/// volume its shell encloses. A solid's shells meet nowhere, and its
+/// material lies on one side of each, so of its shells one, the outer,
+/// holds the others and none of those holds another: a shell inside a
+/// void would bound material inside it, a separate solid, and one inside
+/// the material outside every void would have material on both sides.
+/// The solid's volume is then the outer's less the voids', and positive,
+/// so the outer's is the greatest, greater than the voids' together.
+///
+/// That is asked, not assumed. The shell of the greatest volume must
+/// exceed the rest together by a billionth of their sum, far past the
+/// closed forms' rounding, so that volumes within that of a tie are not
+/// read. Every other shell must hold a point inside the outer and outside
+/// each of the others, as exact classification against that one shell
+/// reads it, the band of On widened to what the point's vertex states:
+/// the shells meet nowhere, so one point of a shell answers for all of
+/// it. A shell inside a void, or outside the outer, answers otherwise.
+fn shells_turned_by_volume(
+    model: &Model,
+    faces: &[Shape],
+    region_of: &[usize],
+    settled: &[Option<Moments>],
+    sets: &[Vec<(Shape, bool)>],
+    solids: &[SolidShells],
+    tol: Tolerances,
+) -> OgeomResult<Option<ogeom_core::FastSet<Occurrence>>> {
+    let key = |f: &Shape| (f.node(), f.location().clone());
+    let mut place: ogeom_core::FastMap<Occurrence, (usize, bool)> = ogeom_core::FastMap::default();
+    for (at, set) in sets.iter().enumerate() {
+        for (face, against) in set {
+            place.insert(key(face), (at, *against));
+        }
+    }
+    let mut volume = vec![0.0; sets.len()];
+    for (found, &at) in settled.iter().zip(region_of) {
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        let Some(&(set, against)) = place.get(&key(&faces[at])) else {
+            return Ok(None);
+        };
+        volume[set] += if against { -found.mass } else { found.mass };
+    }
+    let mut turned = ogeom_core::FastSet::default();
+    for SolidShells(shells) in solids {
+        let size = |k: usize| volume[shells[k].0].abs();
+        let Some(outer) = (0..shells.len()).max_by(|&a, &b| size(a).total_cmp(&size(b))) else {
+            return Ok(None);
+        };
+        let all: f64 = (0..shells.len()).map(size).sum();
+        let rest = all - size(outer);
+        if size(outer) - rest <= all * 1e-9 {
+            return Ok(None);
+        }
+        for k in (0..shells.len()).filter(|&k| k != outer) {
+            let Some((point, band)) = point_of(model, &shells[k].1)? else {
+                return Ok(None);
+            };
+            let Ok(read) = tol.read_at(tol.scale() * tol.confusion() / band.max(tol.confusion()))
+            else {
+                return Ok(None);
+            };
+            for (j, (_, shell)) in shells.iter().enumerate() {
+                if j == k {
+                    continue;
+                }
+                let want = if j == outer {
+                    crate::Containment::In
+                } else {
+                    crate::Containment::Out
+                };
+                match crate::classify_in_solid_exact(model, shell, point, read) {
+                    Ok(found) if found == want => {}
+                    Err(ogeom_core::OgeomError::Cancelled) => {
+                        return Err(ogeom_core::OgeomError::Cancelled);
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        }
+        for (k, (set, _)) in shells.iter().enumerate() {
+            let inward = (volume[*set] > 0.0) != (k == outer);
+            turned.extend(
+                sets[*set]
+                    .iter()
+                    .filter(|(_, against)| *against != inward)
+                    .map(|(f, _)| key(f)),
+            );
+        }
+    }
+    Ok(Some(turned))
+}
+
+/// A point of `shell`: its vertex stating the least, placed, with what
+/// that vertex states.
+fn point_of(model: &Model, shell: &Shape) -> OgeomResult<Option<(Point, f64)>> {
+    let mut best: Option<(Point, f64)> = None;
+    for vertex in explore(model, shell, Filter::OfType(ShapeType::Vertex))? {
+        if let Some(data) = model.node(&vertex).and_then(|n| n.data().as_vertex())
+            && best.is_none_or(|(_, t)| data.tolerance.get() < t)
+        {
+            best = Some((
+                vertex.transform(model.datums())?.apply(data.point),
+                data.tolerance.get(),
+            ));
+        }
+    }
+    Ok(best)
+}
+
 /// The faces of every shell of a solid with more than one shell, each
 /// shell's faces by occurrence.
 fn shells_of_several(
@@ -2769,6 +2967,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A block 4 on a side holding a cube void 1 on a side, built from the
+    /// two boxes' shells, and the faces of each shell.
+    fn block_with_a_void(model: &mut Model) -> (Shape, Vec<Shape>, Vec<Shape>) {
+        let outer = make_box(model, Frame::WORLD, (4.0, 4.0, 4.0), T).unwrap();
+        let at = Frame::new(Point::new(1.5, 1.5, 1.5), Direction::Z, Direction::X, T).unwrap();
+        let inner = make_box(model, at, (1.0, 1.0, 1.0), T).unwrap();
+        let shell = |model: &Model, solid: &Shape| {
+            explore(model, solid, Filter::OfType(ShapeType::Shell)).unwrap()[0].clone()
+        };
+        let (outer, inner) = (
+            shell(model, &outer.shape),
+            shell(model, &inner.shape).reversed(),
+        );
+        let solid = model.add_solid(&[outer.clone(), inner.clone()]).unwrap();
+        let faces = |model: &Model, shell: &Shape| {
+            explore(model, shell, Filter::OfType(ShapeType::Face)).unwrap()
+        };
+        let (outer, inner) = (faces(model, &outer), faces(model, &inner));
+        (solid, outer, inner)
+    }
+
+    /// The faces of `solid`, as it holds them, gathered in `sets` by
+    /// `set_of` each face's place among them.
+    fn sets_by(
+        model: &Model,
+        solid: &Shape,
+        set_of: impl Fn(&Shape) -> usize,
+    ) -> Vec<Vec<(Shape, bool)>> {
+        let mut sets: Vec<Vec<(Shape, bool)>> = Vec::new();
+        for face in explore(model, solid, Filter::OfType(ShapeType::Face)).unwrap() {
+            let at = set_of(&face);
+            if sets.len() <= at {
+                sets.resize(at + 1, Vec::new());
+            }
+            sets[at].push((face, false));
+        }
+        sets
+    }
+
+    /// Shells are turned by their volumes only where every set is one
+    /// whole closed shell: a face standing in a set of its own, as a face
+    /// the walks set aside or never read does, turned against its shell or
+    /// not, leaves the solid to the probe and the mesh.
+    #[test]
+    fn shells_are_turned_by_volume_only_where_each_set_is_a_whole_shell() {
+        let mut model = Model::new();
+        let (solid, _, inner) = block_with_a_void(&mut model);
+        let of = |faces: &[Shape], f: &Shape| faces.iter().any(|g| g.node() == f.node());
+        let whole = sets_by(&model, &solid, |f| usize::from(of(&inner, f)));
+        let found = shells_as_sets(&model, &solid, &whole).unwrap();
+        assert!(
+            found.is_some_and(|s| s.len() == 1 && s[0].0.len() == 2),
+            "two whole shells"
+        );
+
+        let aside = inner[2].node();
+        let split = sets_by(&model, &solid, |f| {
+            if f.node() == aside {
+                2
+            } else {
+                usize::from(of(&inner, f))
+            }
+        });
+        assert!(shells_as_sets(&model, &solid, &split).unwrap().is_none());
+
+        let mut flipped = split.clone();
+        flipped[2][0].0 = flipped[2][0].0.reversed();
+        flipped[2][0].1 = true;
+        assert!(shells_as_sets(&model, &solid, &flipped).unwrap().is_none());
+
+        let mut one = whole.clone();
+        let moved: Vec<_> = one.remove(1);
+        one[0].extend(moved);
+        assert!(shells_as_sets(&model, &solid, &one).unwrap().is_none());
+    }
+
+    /// A shell open where a face is missing encloses no volume of its own,
+    /// so its faces' flux turns nothing, even where they are a whole set.
+    #[test]
+    fn an_open_shell_is_not_turned_by_volume() {
+        let mut model = Model::new();
+        let (_, outer, inner) = block_with_a_void(&mut model);
+        let outer = model.add_shell(&outer).unwrap();
+        let open = model.add_shell(&inner[1..]).unwrap();
+        let solid = model.add_solid(&[outer, open]).unwrap();
+        let first: Vec<_> = inner[1..].iter().map(Shape::node).collect();
+        let sets = sets_by(&model, &solid, |f| usize::from(first.contains(&f.node())));
+        assert!(shells_as_sets(&model, &solid, &sets).unwrap().is_none());
     }
 
     #[test]

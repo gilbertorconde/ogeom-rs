@@ -159,12 +159,69 @@ fn square_to_axis(along: f64, tol: Tolerances) -> bool {
 /// of a radian, and across a part that is nothing; a microradian across a
 /// hundred millimetres is a thousand times the confusion, and a line.
 fn plane_plane(a: ogeom_math::Plane, b: ogeom_math::Plane, reach: f64, tol: Tolerances) -> Meeting {
+    plane_plane_apart_by(a, b, reach, a.distance_to(b.origin()), tol)
+}
+
+/// Two planes standing over the windows `windows` of their own charts:
+/// [`plane_plane`] across the smaller window, the gap between the two
+/// measured at its centre, or at the nearer centre of two windows of one
+/// size. A plane's chart runs along its frame's unit
+/// axes, so a window's diagonal is the reach of what stands in it, however
+/// far the carrier's stated domain runs.
+pub(crate) fn plane_plane_over(
+    a: &ogeom_geom::PlaneSurface,
+    b: &ogeom_geom::PlaneSurface,
+    windows: (crate::ParameterWindow, crate::ParameterWindow),
+    tol: Tolerances,
+) -> Meeting {
+    let reach = |((u0, u1), (v0, v1)): crate::ParameterWindow| (u1 - u0).hypot(v1 - v0);
+    let centre = |plane: ogeom_math::Plane, ((u0, u1), (v0, v1)): crate::ParameterWindow| {
+        let frame = plane.frame();
+        frame.origin()
+            + frame.x().vector() * (0.5 * (u0 + u1))
+            + frame.y().vector() * (0.5 * (v0 + v1))
+    };
+    let (ra, rb) = (reach(windows.0), reach(windows.1));
+    if !(ra.is_finite() && rb.is_finite() && ra > 0.0 && rb > 0.0) {
+        return plane_plane(
+            a.plane(),
+            b.plane(),
+            window_reach(a).min(window_reach(b)),
+            tol,
+        );
+    }
+    let (a, b) = (a.plane(), b.plane());
+    let (at_a, at_b) = (
+        || b.distance_to(centre(a, windows.0)),
+        || a.distance_to(centre(b, windows.1)),
+    );
+    // Windows of one size are measured at both centres, the nearer taken,
+    // so the order the two are given in cannot decide.
+    let gap = if ra < rb {
+        at_a()
+    } else if rb < ra {
+        at_b()
+    } else {
+        at_a().min(at_b())
+    };
+    plane_plane_apart_by(a, b, ra.min(rb), gap, tol)
+}
+
+/// [`plane_plane`], the planes, where parallel, standing `gap` apart where
+/// they stand over what they bound.
+fn plane_plane_apart_by(
+    a: ogeom_math::Plane,
+    b: ogeom_math::Plane,
+    reach: f64,
+    gap: f64,
+    tol: Tolerances,
+) -> Meeting {
     let turn = a.normal().angle(b.normal());
     let turn = turn.min(core::f64::consts::PI - turn);
     if turn <= tol.angular().max(tol.confusion() / reach) {
         // Parallel. Either the same plane or two that never meet, decided by
-        // whether one contains the other's origin.
-        return if a.distance_to(b.origin()) <= tol.confusion() {
+        // the gap between them.
+        return if gap <= tol.confusion() {
             Meeting::Same
         } else {
             Meeting::Apart

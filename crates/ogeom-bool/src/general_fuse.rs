@@ -118,6 +118,14 @@ fn fused_as(
     let settle = SETTLE_FROM_BOTH_SIDES.get();
     let read_at_centre = PROBE_AT_CENTRE.get();
     let read_thin = AT_STATED.get();
+    let stated = crate::pieces::stated();
+    // How far apart two ends a node welds must stand before the node is a
+    // junction of its own.
+    let weld_floor = if stated {
+        tol.confusion()
+    } else {
+        tol.confusion() * 1e2
+    };
     ogeom_core::progress::stage("boolean: gather");
     let mut ga = gather(
         model,
@@ -420,6 +428,36 @@ fn fused_as(
             (e.vertices[1], e.ends[1].1 + e.tolerance),
         ]);
     }
+    // A strand's ends in space, or none for a pole.
+    let space_ends = |face: &GFace, tag: &Tag| -> OgeomResult<Option<(Point, Point)>> {
+        Ok(Some(match tag {
+            Tag::Boundary { edge, range } => {
+                let e = &face.edges[*edge];
+                (
+                    e.curve.point_at(range.0, tol)?,
+                    e.curve.point_at(range.1, tol)?,
+                )
+            }
+            Tag::Contact { contact, range } => {
+                let c = &contacts[*contact];
+                (
+                    c.curve.point_at(range.0, tol)?,
+                    c.curve.point_at(range.1, tol)?,
+                )
+            }
+            Tag::Section { section, range } => {
+                let sec = &sections[*section];
+                let domain = sec.curve.domain();
+                (
+                    sec.curve
+                        .point_at(at_param(range.0, domain, sec.closed), tol)?,
+                    sec.curve
+                        .point_at(at_param(range.1, domain, sec.closed), tol)?,
+                )
+            }
+            Tag::Pole { .. } => return Ok(None),
+        }))
+    };
     let strands_of = |from_a: bool,
                       fi: usize,
                       face: &GFace|
@@ -950,33 +988,47 @@ fn fused_as(
             face.holes_aside
                 .iter()
                 .fold(face.tolerance, |acc, hole| acc.max(hole.doubt))
-                .min(doubt_of(face))
+                .min(doubt_of(face, stated))
+        };
+        // The least the face's chart holds two nodes apart by: on a plane,
+        // whose chart is lengths, two confusions where every feature is one
+        // only within what it states, which is what two points each within
+        // a confusion of one point keep between them.
+        let snap_floor = if stated && matches!(face.surface, SurfaceGeometry::Plane(_)) {
+            tol.confusion() * 2.0
+        } else {
+            param_snap(&face.surface, tol)
         };
         let near = contacts
             .iter()
             .filter(|c| c.target_from_a == from_a && c.target_face == fi)
-            .fold(param_snap(&face.surface, tol), |acc, c| {
-                acc.max(c.tolerance * 2.0)
+            .fold(snap_floor, |acc, c| {
+                acc.max(c.tolerance * if stated { 1.0 } else { 2.0 })
             })
             .max(tol.confusion() * 2.0)
             .max(everywhere(face))
             .max(if read_thin { 0.0 } else { spread })
-            .max(
-                if !read_thin
-                    && sections.iter().any(|s| {
-                        s.tolerance > 0.0
-                            && if from_a {
-                                s.face_a == fi
-                            } else {
-                                s.face_b == fi
-                            }
-                    })
-                {
+            .max({
+                let on_face = sections.iter().filter(|s| {
+                    s.tolerance > 0.0
+                        && if from_a {
+                            s.face_a == fi
+                        } else {
+                            s.face_b == fi
+                        }
+                });
+                if read_thin {
+                    0.0
+                } else if stated {
+                    on_face
+                        .fold(0.0_f64, |acc, s| acc.max(honest(s.tolerance, tol)))
+                        .min(tol.confusion() * 1e3)
+                } else if on_face.count() > 0 {
                     tol.confusion() * 1e3
                 } else {
                     0.0
-                },
-            );
+                }
+            });
         // The face a section shares with this one.
         let other = |section: usize| -> &GFace {
             let s = &sections[section];
@@ -1022,9 +1074,9 @@ fn fused_as(
                 let Ok(q) = face.surface.point_at(at.x, at.y, tol) else {
                     continue;
                 };
-                let mut weld = doubt_at(face, q, tol)?.max(near);
+                let mut weld = doubt_at(face, q, stated, tol)?.max(near);
                 if let Tag::Section { section, .. } = st.tag {
-                    weld = weld.max(doubt_at(other(section), q, tol)?);
+                    weld = weld.max(doubt_at(other(section), q, stated, tol)?);
                     // An exact section's stop read at an exact edge's end
                     // vertex (see the crossings in [`fill`]) stands beside
                     // the vertex by as far as the section passes it, up to
@@ -1089,7 +1141,7 @@ fn fused_as(
             .fold(f64::INFINITY, f64::min);
         let in_chart = |length: f64| -> f64 {
             if stretch.is_finite() && stretch > 1.0 {
-                (length / stretch).max(param_snap(&face.surface, tol))
+                (length / stretch).max(snap_floor)
             } else {
                 length
             }
@@ -1151,7 +1203,7 @@ fn fused_as(
             .iter()
             .filter(|k| k.2 * 2.0 <= face_snap)
             .fold(face_snap, |acc, k| acc.min(k.2))
-            .max(param_snap(&face.surface, tol));
+            .max(snap_floor);
         for (e, r) in ends.iter().zip(reach.iter_mut()) {
             for &(a, b, half) in &kept {
                 if half * 2.0 <= *r && (e.2.distance(a) <= *r || e.2.distance(b) <= *r) {
@@ -1208,10 +1260,16 @@ fn fused_as(
             face.edges
                 .iter()
                 .flat_map(|e| {
-                    e.vertices
-                        .iter()
-                        .zip(e.ends)
-                        .map(|(&v, (_, radius))| (v, radius + e.tolerance))
+                    e.vertices.iter().zip(e.ends).map(|(&v, (_, radius))| {
+                        (
+                            v,
+                            if stated {
+                                radius.max(e.tolerance)
+                            } else {
+                                radius + e.tolerance
+                            },
+                        )
+                    })
                 })
                 .chain(contact_vertices)
                 .any(|(v, within)| {
@@ -1407,26 +1465,42 @@ fn fused_as(
             }
             // A node holding ends that stand apart in space is one vertex
             // there, on every face: a junction reaching each of them, unless
-            // one the paving found holds them all already.
+            // one the paving found holds them all already. Where every
+            // feature is one only within what it states, each end stands
+            // where its own curve ends, not where the chart puts it (a chart
+            // point on a sphere stands microns off the exact corner its edges
+            // meet at).
+            let mut at_end: Vec<Point> = ends.iter().map(|e| e.3).collect();
+            if stated {
+                for (i, e) in ends.iter().enumerate() {
+                    if let Some((from, to)) = space_ends(face, &strands[e.0].tag)? {
+                        at_end[i] = if from.distance(e.3) <= to.distance(e.3) {
+                            from
+                        } else {
+                            to
+                        };
+                    }
+                }
+            }
             let mut spread_of = vec![0.0_f64; ends.len()];
             let mut held = vec![true; ends.len()];
             for i in 0..ends.len() {
                 let r = root(&mut class, i);
                 if let Some(k) = node[r] {
-                    spread_of[r] = spread_of[r].max(ends[k].3.distance(ends[i].3));
+                    spread_of[r] = spread_of[r].max(at_end[k].distance(at_end[i]));
                     held[r] &= junctions.iter().any(|j| {
-                        j.at.distance(ends[k].3) <= j.reach && j.at.distance(ends[i].3) <= j.reach
+                        j.at.distance(at_end[k]) <= j.reach && j.at.distance(at_end[i]) <= j.reach
                     });
                 }
             }
             for (r, k) in node.iter().enumerate() {
                 if let Some(k) = *k
-                    && spread_of[r] > tol.confusion() * 1e2
+                    && spread_of[r] > weld_floor
                     && !held[r]
                 {
                     welds.push(Junction {
-                        at: ends[k].3,
-                        reach: spread_of[r] + tol.confusion() * 1e2,
+                        at: at_end[k],
+                        reach: spread_of[r] + weld_floor,
                         onto_vertex: false,
                         vertex: None,
                         found: 0.0,
@@ -1757,36 +1831,6 @@ fn fused_as(
                 junctions.extend(welds);
             }
             let mut pieces: Vec<FacePiece> = Vec::new();
-            // A strand's ends in space, or none for a pole.
-            let space_ends = |face: &GFace, tag: &Tag| -> OgeomResult<Option<(Point, Point)>> {
-                Ok(Some(match tag {
-                    Tag::Boundary { edge, range } => {
-                        let e = &face.edges[*edge];
-                        (
-                            e.curve.point_at(range.0, tol)?,
-                            e.curve.point_at(range.1, tol)?,
-                        )
-                    }
-                    Tag::Contact { contact, range } => {
-                        let c = &contacts[*contact];
-                        (
-                            c.curve.point_at(range.0, tol)?,
-                            c.curve.point_at(range.1, tol)?,
-                        )
-                    }
-                    Tag::Section { section, range } => {
-                        let sec = &sections[*section];
-                        let domain = sec.curve.domain();
-                        (
-                            sec.curve
-                                .point_at(at_param(range.0, domain, sec.closed), tol)?,
-                            sec.curve
-                                .point_at(at_param(range.1, domain, sec.closed), tol)?,
-                        )
-                    }
-                    Tag::Pole { .. } => return Ok(None),
-                }))
-            };
             // A strand this face's own weld collapses is one point in space
             // as well: its ends become one junction, or the pieces either
             // side of it end on two vertices the chart says are one, and a
@@ -1796,11 +1840,11 @@ fn fused_as(
                 if st.polyline.len() >= 2
                     && chart_length(&st.polyline) <= face_snap
                     && let Some((from, to)) = space_ends(face, &st.tag)?
-                    && from.distance(to) > tol.confusion() * 1e2
+                    && from.distance(to) > weld_floor
                 {
                     junctions.push(Junction {
                         at: from.midpoint(to),
-                        reach: from.distance(to) / 2.0 + tol.confusion() * 1e2,
+                        reach: from.distance(to) / 2.0 + weld_floor,
                         onto_vertex: false,
                         vertex: None,
                         found: 0.0,
@@ -1857,7 +1901,7 @@ fn fused_as(
                     );
                     junctions.push(Junction {
                         at: from.midpoint(to),
-                        reach: from.distance(to) / 2.0 + tol.confusion() * 1e2,
+                        reach: from.distance(to) / 2.0 + weld_floor,
                         onto_vertex: false,
                         vertex: None,
                         found: 0.0,
