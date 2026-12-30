@@ -459,7 +459,15 @@ its eighty columns, and a solid, a free curve and a point carry the
 whole name in a Name property where it is plain ASCII with no comma or
 semicolon; a part or layer name the deck keeps only in part is reported
 by name. `write_iges_with` can write solids as their trimmed faces (144) instead
-of manifold solids, for readers without the B-rep entities.
+of manifold solids, for readers without the B-rep entities. The reader
+sews such faces back into the solid they bound: a boundary that walks a
+seam one way and back reads as one edge used twice, a whole circle or
+ellipse keeps the sense its file states, a closed shell facing into
+what it encloses and lying inside one facing out, every face of it shown
+clear of every face of that one by bounds that move with the shells, is
+the void it bounds there, any other closed shell is a solid of its own, a
+shell facing in among them named in a warning, and a surface sewing finds
+to enclose nothing is left out by name.
 - **io.mesh-formats**: The mesh exchange formats: STL, OBJ, PLY, glTF/GLB, 3MF, with welding on import · `covered`
 - **io.native-format**: The native shape interchange format, versioned, with location and triangulation sets · `covered`
 - **io.obj-materials**: OBJ colours: material libraries' diffuse colours, PNG and JPEG textures sampled at each corner, per-vertex colours · `covered`
@@ -535,4 +543,4 @@ of manifold solids, for readers without the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 89592b7ece053783 -->
+<!-- ledger-checksum: 5333e47c43e7c270 -->

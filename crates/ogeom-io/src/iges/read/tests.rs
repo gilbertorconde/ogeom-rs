@@ -59,6 +59,35 @@ fn line(from: [f64; 3], to: [f64; 3]) -> Entity {
     )
 }
 
+/// A real that is not a finite number names no coordinate: a spline or a
+/// line giving one is refused, naming the entity and the parameter.
+#[test]
+fn an_entity_giving_a_real_that_is_not_finite_is_refused_by_name() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let spline = entity(
+            126,
+            0,
+            reals(&[
+                1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, bad,
+                1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0,
+            ]),
+        );
+        for (what, e, at) in [
+            ("spline", spline, 16),
+            ("line", line([0.0, 0.0, 0.0], [bad, 1.0, 0.0]), 4),
+        ] {
+            let f = file(vec![(3, e)]);
+            let err = reader(&f).curve(3).unwrap_err().to_string();
+            assert!(
+                err.contains("D3")
+                    && err.contains(&format!("parameter {at} "))
+                    && err.contains("not a finite number"),
+                "{what} with {bad}: {err}"
+            );
+        }
+    }
+}
+
 /// A conic arc whose squares differ in sign is a hyperbola, and one
 /// missing a square is a parabola; each reads as its own curve, the arc
 /// running from the file's start to its terminate point whichever way

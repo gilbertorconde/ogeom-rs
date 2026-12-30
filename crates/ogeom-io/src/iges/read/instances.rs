@@ -46,16 +46,34 @@ impl<'a> Reader<'a> {
                 }
                 let sewn = sew(&mut self.model, &copy.faces, tol)?;
                 self.trace_colours(&copy.faces, &sewn.history, None, None);
+                let lost = copy
+                    .faces
+                    .iter()
+                    .filter(|face| sewn.history.is_deleted(face))
+                    .count();
+                if lost > 0 {
+                    self.report.warnings.push(format!(
+                        "D{de}: {lost} placed surfaces left out: once sewn their \
+                         boundaries enclose nothing"
+                    ));
+                }
+                let mut closed = Vec::new();
                 for shell in &sewn.shells {
                     ogeom_algo::join_seam_columns(&mut self.model, shell, tol)?;
                     if ogeom_algo::is_shell_closed(&self.model, shell)? {
-                        placed
-                            .solids
-                            .push(make_solid(&mut self.model, std::slice::from_ref(shell))?.shape);
+                        closed.push(shell.clone());
                     } else {
                         placed.sheets.push(shell.clone());
                     }
                 }
+                let whose = format!("D{de}");
+                placed.solids.extend(solids_of_closed_shells(
+                    &mut self.model,
+                    &closed,
+                    &whose,
+                    &mut self.report.warnings,
+                    tol,
+                )?);
             }
         }
         Ok(placed)

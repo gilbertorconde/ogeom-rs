@@ -1,0 +1,2 @@
+- **Fixed: a face meshed far from the origin panicked in a debug build.**
+  - Corners of a face more than about 1.8e12 model units from the origin were filed in cells whose numbers overflow when the cells around them are looked up, which panics where overflow is checked. The cell numbers now saturate, and corners that far out share cells and are told apart by distance. A box 9.3e13 from the origin written to IGES as trimmed surfaces reads back where it was written.

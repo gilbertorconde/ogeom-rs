@@ -1314,7 +1314,9 @@ fn reaching(bound: Aabb, axis: usize, level: f64, by: f64) -> Option<Aabb> {
 ///
 /// A flat or ruled patch reaches nowhere: every one of its points lies on a
 /// straight line between two points of its own boundary, so the boundary's
-/// bound holds it and this adds nothing. A sphere's or a torus's does (a
+/// bound holds it and this adds nothing. A cone face that may hold its
+/// apex adds the apex: the rulings of a cap over it run from the rim to
+/// the apex, not to the rim again. A sphere's or a torus's does (a
 /// sphere zone's apex is a bulge between its rims, past the hull of every
 /// vertex it has), and for those the bulge is where the surface reaches its
 /// own extreme along each world axis, when that point lies inside the face.
@@ -1336,6 +1338,13 @@ fn patch_bulge(
 ) -> OgeomResult<(Aabb, Vec<(usize, f64)>)> {
     use ogeom_geom::Surface as _;
     let carried = |local: Aabb| Ok((local.transformed(placement), Vec::new()));
+    // A cone's point closes no ruling between two boundary points: a cap
+    // over the apex holds a point its boundary's hull may leave out.
+    if let Some(cone) = cone_of(surface)
+        && may_hold_apex(model, face, surface_id, &cone, tol)?
+    {
+        return Ok((Aabb::of_point(placement.apply(cone.apex())), Vec::new()));
+    }
     let ruled = match surface {
         SurfaceGeometry::Extrusion(e) => swept_rounding(e, [0.0; 3]).is_some(),
         other => flat_or_drum(other),
@@ -1450,8 +1459,77 @@ fn patch_bulge(
     Ok((out, levels))
 }
 
+/// The cone `surface` lies on, itself or as the basis of a trim, which
+/// shares its chart.
+pub(crate) fn cone_of(surface: &SurfaceGeometry) -> Option<ogeom_math::Cone> {
+    match surface {
+        SurfaceGeometry::Cone(c) => Some(c.cone()),
+        SurfaceGeometry::Trimmed(t) => cone_of(t.basis()),
+        _ => None,
+    }
+}
+
+/// Whether `face`, whose pcurves lie on `surface_id` over the chart of
+/// `cone`, may hold the cone's apex away from its boundary.
+///
+/// Without its apex a cone is an annulus on each side of it, and a region
+/// of an annulus that keeps off its hole has a boundary that turns round
+/// the axis, all told, no times at all: a band's two rims turn opposite
+/// ways. A cap closing over the apex is bounded by its rim alone, which
+/// turns once. So the chart angle the face's edges run through, each in its
+/// direction in the face and summed on each side of the apex, is near a
+/// whole turn on one side wherever the face holds the apex inside it, and
+/// near nothing where it does not. A face whose boundary reaches the apex
+/// has it on that boundary, which bounds it either way. An edge with no
+/// pcurve there, or one that cannot be read, says nothing, and the face may
+/// hold the apex.
+pub(crate) fn may_hold_apex(
+    model: &Model,
+    face: &Shape,
+    surface_id: ogeom_topo::SurfaceId,
+    cone: &ogeom_math::Cone,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let mut turns = [0.0_f64; 2];
+    for wire in model.children_of(face)? {
+        for edge in model.children_of(&wire)? {
+            let Some(data) = model.node(&edge).and_then(|n| n.data().as_edge()) else {
+                return Ok(true);
+            };
+            let reversed = edge.orientation() == Orientation::Reversed;
+            let (id, range) = match data.pcurve_for(surface_id, edge.location()) {
+                Some(EdgeRepr::PCurve { curve, range, .. }) => (*curve, *range),
+                Some(EdgeRepr::Seam {
+                    forward,
+                    reversed: other,
+                    range,
+                    ..
+                }) => (if reversed { *other } else { *forward }, *range),
+                _ => return Ok(true),
+            };
+            let Some(curve) = model.geometry().pcurve(id) else {
+                return Ok(true);
+            };
+            let (Ok(a), Ok(b)) = (curve.point_at(range.0, tol), curve.point_at(range.1, tol))
+            else {
+                return Ok(true);
+            };
+            let run = if reversed { a.x - b.x } else { b.x - a.x };
+            let side = usize::from(cone.radius_at(a.y) < 0.0);
+            turns[side] += run;
+        }
+    }
+    // A closed boundary turns a whole number of times; half a turn is far
+    // wider than the rounding of the sum. A sum that is not a number says
+    // nothing.
+    Ok(turns
+        .iter()
+        .any(|t| t.is_nan() || t.abs() >= core::f64::consts::PI))
+}
+
 /// Whether a face on `surface` lies in the hull of its boundary: a plane,
-/// a drum or a cone, or a trim of one, which shares its chart.
+/// a drum or a cone, or a trim of one, which shares its chart. A cone face
+/// does only where it keeps off the apex ([`may_hold_apex`]).
 fn flat_or_drum(surface: &SurfaceGeometry) -> bool {
     match surface {
         SurfaceGeometry::Plane(_) | SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Cone(_) => true,

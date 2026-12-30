@@ -372,6 +372,20 @@ fn referenced_files(file: &File) -> Vec<String> {
 /// disk and finds them beside it. Here every instance of one is refused
 /// by name.
 ///
+/// Surfaces the deck leaves outside any manifold solid are sewn, and each
+/// closed shell sewing makes bounds a solid. A closed shell is a cavity
+/// of another only where its faces face into what it encloses, the
+/// other's face out of what that encloses, every face of the one is shown
+/// clear of every face of the other by bounds that move with the shells
+/// (see [`ogeom_algo::build::nested_solids`]), and the one lies inside the
+/// other; a solid with cavities that does not check usable is read as its
+/// shells' solids instead, with a warning. Every other closed shell is a
+/// solid of its own, turned to face out: a part inside another or across
+/// it, and all shells of a deck whose surfaces all face in. A shell facing
+/// in that is read so, as a cavity touching its wall, is named in a
+/// warning. Sewing turns a shell whose faces disagree to face out, so a
+/// deck of mixed orientation reads as separate solids.
+///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
@@ -456,9 +470,11 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
     // entities belong to something else and are not top-level geometry; the
     // subordinate switch is the second two-digit field of the status word.
     let mut faces = Vec::new();
+    // The directory entry each face was read from.
+    let mut face_des = Vec::new();
     // Which directory entry built which shape, for levels and groups.
     let mut built_from: Vec<(i64, Shape)> = solids.clone();
-    let face_des: Vec<i64> = file
+    let trimmed_des: Vec<i64> = file
         .entities
         .iter()
         .filter(|(de, e)| {
@@ -469,9 +485,9 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
         })
         .map(|(de, _)| *de)
         .collect();
-    let total = face_des.len() as u64;
-    reader.trim_poles = reader.poles_of_trims(&face_des);
-    for (done, de) in face_des.into_iter().enumerate() {
+    let total = trimmed_des.len() as u64;
+    reader.trim_poles = reader.poles_of_trims(&trimmed_des);
+    for (done, de) in trimmed_des.into_iter().enumerate() {
         ogeom_core::progress::checkpoint()?;
         ogeom_core::progress::stage_at("iges: face", done as u64 + 1, total);
         match reader.face(de) {
@@ -479,6 +495,7 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
                 built_from.push((de, face.clone()));
                 reader.record_face(de, &face, None, None);
                 faces.push(face);
+                face_des.push(de);
             }
             Err(e) => reader
                 .report
@@ -507,6 +524,7 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
                 built_from.push((de, face.clone()));
                 reader.record_face(de, &face, None, None);
                 faces.push(face);
+                face_des.push(de);
             }
             Err(e) => reader
                 .report
@@ -518,16 +536,32 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
     if !faces.is_empty() {
         let sewn = sew(&mut reader.model, &faces, tol)?;
         reader.trace_colours(&faces, &sewn.history, None, None);
+        for (face, de) in faces.iter().zip(&face_des) {
+            if sewn.history.is_deleted(face) {
+                reader.report.warnings.push(format!(
+                    "D{de}: surface left out: once sewn its boundary encloses nothing"
+                ));
+            }
+        }
+        let mut closed = Vec::new();
         for shell in &sewn.shells {
             // A face's seam sewn from two edges is one edge holding its
             // column as plain pcurves; it is made the seam it is.
             ogeom_algo::join_seam_columns(&mut reader.model, shell, tol)?;
             if ogeom_algo::is_shell_closed(&reader.model, shell)? {
-                let solid = make_solid(&mut reader.model, std::slice::from_ref(shell))?.shape;
-                solids.push((0, solid));
+                closed.push(shell.clone());
             } else {
                 sheets.push(shell.clone());
             }
+        }
+        for solid in solids_of_closed_shells(
+            &mut reader.model,
+            &closed,
+            "trimmed surfaces",
+            &mut reader.report.warnings,
+            tol,
+        )? {
+            solids.push((0, solid));
         }
     }
 
@@ -885,6 +919,22 @@ impl<'a> Reader<'a> {
         let Some(entity) = self.file.entity(de) else {
             ogeom_bail!(Construction, "IGES pointer D{de} names no entity");
         };
+        // The parser reads `inf`, `NaN` and exponents past the range of a
+        // double as reals, and no geometry is built on one: no test of it
+        // settles anything. A colour definition is read off the file
+        // itself, and keeps its own leniency.
+        if let Some((i, x)) = entity.params.iter().enumerate().find_map(|(i, v)| match v {
+            Value::Real(x) if !x.is_finite() => Some((i, *x)),
+            _ => None,
+        }) {
+            ogeom_bail!(
+                Construction,
+                "IGES entity D{} (type {}) gives its parameter {} as {x}, which is not a finite number",
+                de.abs(),
+                entity.kind,
+                i + 1
+            );
+        }
         if self.visited.insert(de.abs(), ()).is_none() && entity.status / 1_000_000 == 1 {
             self.report.warnings.push(format!(
                 "D{}: blanked type {} imported without visibility control",
@@ -1114,6 +1164,85 @@ fn frame_about(origin: Point, axis: Direction, tol: Tolerances) -> OgeomResult<F
     };
     let x = Direction::from_cross(axis.vector(), seed, tol)?;
     Frame::new(origin, axis, x, tol)
+}
+
+/// The solids sewn closed shells bound, a shell facing into what it
+/// encloses, lying inside one facing out and shown apart from it, the void
+/// it bounds there (see [`ogeom_algo::build::nested_solids`]); every other
+/// shell is the solid it bounds. A solid with voids that checks broken is
+/// read as its shells' solids instead, each on its own, and `warnings`
+/// says so, after `whose`, as it names a shell facing in that is read as a
+/// solid of its own.
+fn solids_of_closed_shells(
+    model: &mut Model,
+    shells: &[Shape],
+    whose: &str,
+    warnings: &mut Vec<String>,
+    tol: Tolerances,
+) -> OgeomResult<Vec<Shape>> {
+    let alone = |model: &mut Model, shell: &Shape| -> OgeomResult<Shape> {
+        Ok(make_solid(model, std::slice::from_ref(shell))?.shape)
+    };
+    if shells.len() < 2 {
+        return shells.iter().map(|shell| alone(model, shell)).collect();
+    }
+    let nested = match ogeom_algo::build::nested_solids(model, shells, tol) {
+        Ok(nested) => nested,
+        Err(e) => {
+            warnings.push(format!(
+                "{whose}: the closed shells could not be placed against each other ({e}), so \
+                 each is read as a solid of its own"
+            ));
+            return shells.iter().map(|shell| alone(model, shell)).collect();
+        }
+    };
+    let mut solids = Vec::new();
+    let alone_facing_in = nested
+        .iter()
+        .filter(|n| n.faced_in && n.shells.len() == 1)
+        .count();
+    match alone_facing_in {
+        0 => {}
+        1 => warnings.push(format!(
+            "{whose}: a closed shell facing in could not be shown to be a cavity of any \
+             other and is read as a solid of its own"
+        )),
+        k => warnings.push(format!(
+            "{whose}: {k} closed shells facing in could not be shown to be cavities of any \
+             other and are each read as a solid of their own"
+        )),
+    }
+    for ogeom_algo::build::NestedSolid {
+        solid,
+        shells: bounding,
+        ..
+    } in nested
+    {
+        if bounding.len() == 1 {
+            solids.push(solid);
+            continue;
+        }
+        let found = ogeom_algo::check(model, &solid, tol)?;
+        if found.is_usable() {
+            solids.push(solid);
+            continue;
+        }
+        let what = found
+            .problems
+            .iter()
+            .find(|p| p.severity == ogeom_algo::Severity::Broken)
+            .map_or_else(String::new, |p| p.what.clone());
+        warnings.push(format!(
+            "{whose}: a shell with {} cavities in it reads as a broken solid \
+             ({what}), so each of the {} shells is read as a solid of its own",
+            bounding.len() - 1,
+            bounding.len()
+        ));
+        for &k in &bounding {
+            solids.push(alone(model, &shells[k])?);
+        }
+    }
+    Ok(solids)
 }
 
 #[cfg(test)]

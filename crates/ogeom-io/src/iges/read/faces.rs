@@ -200,7 +200,17 @@ impl<'a> Reader<'a> {
     /// is stitched by geometry: the walk starts from either end of the first
     /// segment, each later segment joins whichever of its ends sits at the
     /// chain's current head, and the last vertex is the first, which is what
-    /// closes the wire. The start whose walk closes is taken.
+    /// closes the wire. The start whose walk closes is taken. A segment
+    /// whose ends are one point (a whole circle or ellipse among others)
+    /// joins the head whichever way it runs, so it runs the way the file
+    /// states it.
+    ///
+    /// A segment that walks back over the points an earlier one walked
+    /// (see [`same_trace`]) is that segment's edge used the other way: the
+    /// boundary crosses a closed surface's seam there, up one side and down
+    /// the other, as a manifold solid's loop states it by using one edge
+    /// twice. Built as one edge, it is the seam it is, and a seam reaching
+    /// a pole gets its walk across the pole's row.
     pub(super) fn wire_edges(
         &mut self,
         face_de: i64,
@@ -242,7 +252,7 @@ impl<'a> Reader<'a> {
             let mut at = start;
             let mut senses = Vec::with_capacity(n);
             for (i, &(s, e)) in ends.iter().enumerate() {
-                let forward = at.distance(s) <= at.distance(e);
+                let forward = s.distance(e) <= weld || at.distance(s) <= at.distance(e);
                 let gap = at.distance(if forward { s } else { e });
                 if gap > weld {
                     return Err((i, gap));
@@ -277,19 +287,95 @@ impl<'a> Reader<'a> {
             }
         };
 
-        let head = make_vertex(&mut self.model, start).shape;
-        let mut at_vertex = head.clone();
-        let mut edges = Vec::with_capacity(n);
-        for (i, (((curve, range), (s, e)), forward)) in
-            segments.into_iter().zip(ends).zip(senses).enumerate()
-        {
-            let this_end = if forward { e } else { s };
-            let last = i + 1 == n;
-            let next_vertex = if last {
-                head.clone()
-            } else {
-                make_vertex(&mut self.model, this_end).shape
-            };
+        // Where each segment starts and ends along the walk.
+        let walked: Vec<(Point, Point)> = ends
+            .iter()
+            .zip(&senses)
+            .map(|(&(s, e), &forward)| if forward { (s, e) } else { (e, s) })
+            .collect();
+        // The earlier segment each one walks back over, if any; each is
+        // walked back over once at most. The earlier segments are found by
+        // where they end, in cells two welds wide: a point within a weld of
+        // another lies in its cell or in one of the 26 around it, however
+        // the division rounds. Far enough out the cell numbers saturate, and
+        // the points there share cells and are told apart by distance.
+        let cell = |p: Point| -> [i64; 3] {
+            #[allow(clippy::cast_possible_truncation)]
+            [p.x, p.y, p.z].map(|c| (c / (2.0 * weld)).floor() as i64)
+        };
+        let mut ending: ogeom_core::FastMap<[i64; 3], Vec<usize>> = ogeom_core::FastMap::default();
+        let mut back_over: Vec<Option<usize>> = vec![None; n];
+        let mut retraced = vec![false; n];
+        for j in 0..n {
+            if walked[j].0.distance(walked[j].1) > weld {
+                let [x, y, z] = cell(walked[j].0);
+                let mut near: Vec<usize> = (-1..=1)
+                    .flat_map(|a| {
+                        (-1..=1).flat_map(move |b| {
+                            (-1..=1).map(move |c| {
+                                [
+                                    x.saturating_add(a),
+                                    y.saturating_add(b),
+                                    z.saturating_add(c),
+                                ]
+                            })
+                        })
+                    })
+                    .filter_map(|key| ending.get(&key))
+                    .flatten()
+                    .copied()
+                    .collect();
+                near.sort_unstable();
+                back_over[j] = near.into_iter().find(|&i| {
+                    !retraced[i]
+                        && walked[j].0.distance(walked[i].1) <= weld
+                        && walked[j].1.distance(walked[i].0) <= weld
+                        && same_trace(&segments[i], &segments[j], self.tol)
+                });
+            }
+            match back_over[j] {
+                Some(i) => retraced[i] = true,
+                None => ending.entry(cell(walked[j].1)).or_default().push(j),
+            }
+        }
+        // The vertex each segment starts at, the walk's start the first's:
+        // a segment walked back over starts where the one it retraces ends
+        // and ends where that one starts.
+        let mut class: Vec<usize> = (0..n).collect();
+        fn root(class: &mut [usize], mut k: usize) -> usize {
+            while class[k] != k {
+                class[k] = class[class[k]];
+                k = class[k];
+            }
+            k
+        }
+        for (j, i) in back_over.iter().enumerate() {
+            if let Some(i) = *i {
+                for (a, b) in [(j, (i + 1) % n), ((j + 1) % n, i)] {
+                    let (a, b) = (root(&mut class, a), root(&mut class, b));
+                    class[a.max(b)] = a.min(b);
+                }
+            }
+        }
+        let mut junctions: Vec<Option<Shape>> = vec![None; n];
+        let mut junction = |model: &mut Model, class: &mut [usize], k: usize| -> Shape {
+            let r = root(class, k % n);
+            junctions[r]
+                .get_or_insert_with(|| {
+                    let at = if r == 0 { start } else { walked[r - 1].1 };
+                    make_vertex(model, at).shape
+                })
+                .clone()
+        };
+        let mut edges: Vec<Shape> = Vec::with_capacity(n);
+        for (i, ((curve, range), forward)) in segments.into_iter().zip(senses).enumerate() {
+            if let Some(earlier) = back_over[i] {
+                let edge = edges[earlier].reversed();
+                edges.push(edge);
+                continue;
+            }
+            let at_vertex = junction(&mut self.model, &mut class, i);
+            let next_vertex = junction(&mut self.model, &mut class, i + 1);
             // The edge is built along its curve's own direction; a segment
             // running against the chain is used reversed, exactly as a
             // hand-built prism's rim edges are.
@@ -316,7 +402,6 @@ impl<'a> Reader<'a> {
                 .reversed()
             };
             edges.push(edge);
-            at_vertex = next_vertex;
         }
         Ok(edges)
     }
@@ -390,6 +475,9 @@ impl<'a> Reader<'a> {
             ),
         > = FastMap::default();
         let mut order: Vec<ogeom_topo::TShapeId> = Vec::new();
+        let poles = ogeom_algo::build::pole_rows(surface, self.tol);
+        // Where the last image walked started and ended.
+        let mut previous_from: Option<ogeom_math::Point2> = None;
         let mut previous: Option<ogeom_math::Point2> = None;
         let mut opening: Option<(ogeom_topo::TShapeId, bool, f64)> = None;
         for edge in edges {
@@ -427,8 +515,34 @@ impl<'a> Reader<'a> {
             if previous.is_none() && counts.get(&edge.node()).copied().unwrap_or(0) == 1 {
                 opening = Some((edge.node(), backwards, start));
             }
-            let mut image =
-                crate::pcurves::shifted_to_meet(&image, start, previous, surface, self.tol)?;
+            // Off a pole any column meets the walk; the one leaving it is
+            // the one the face's side turns the walk toward.
+            let leaving_pole = match (previous_from, previous) {
+                (Some(from), Some(at)) if counts.get(&edge.node()).copied().unwrap_or(0) == 1 => {
+                    poles
+                        .iter()
+                        .find(|&&row| {
+                            (at.y - row).abs() <= self.tol.parametric()
+                                && (from.y - row).abs() > self.tol.parametric()
+                        })
+                        .map(|&row| (at, from.y > row))
+                }
+                _ => None,
+            };
+            let mut image = match (leaving_pole, previous) {
+                (Some((at, above)), _) => {
+                    crate::pcurves::off_pole(&image, start, at, above, surface, self.tol)?
+                }
+                // The walk starts on the column of a seam the face lies
+                // against, so the images chained from it stand where the
+                // columns the face lies against leave them.
+                (None, None) => {
+                    crate::pcurves::onto_inner_column(&image, range, backwards, surface, self.tol)?
+                }
+                (None, _) => {
+                    crate::pcurves::shifted_to_meet(&image, start, previous, surface, self.tol)?
+                }
+            };
             let walked = sides.entry(edge.node()).or_default();
             let first = if backwards { &walked.0 } else { &walked.1 };
             if counts.get(&edge.node()).copied().unwrap_or(0) > 1
@@ -436,6 +550,7 @@ impl<'a> Reader<'a> {
             {
                 image = crate::pcurves::across_from(image, first, range, surface, self.tol)?;
             }
+            previous_from = Some(image.point_at(start, self.tol)?);
             previous = Some(image.point_at(end, self.tol)?);
             if backwards {
                 walked.1 = Some(image);
@@ -665,6 +780,71 @@ impl<'a> Reader<'a> {
             )?;
         }
         Ok(())
+    }
+}
+
+/// Whether boundary segment `b` traces the points segment `a` traces, its
+/// ends being known to be `a`'s: the same curve over the same range; two
+/// straight segments; two arcs of one circle or one ellipse whose middles
+/// meet, an arc being fixed by its conic, its ends and one point between;
+/// or a B-spline over the range its reversal (or it) has, control point by
+/// control point within the confusion distance, which bounds every point
+/// of the curve within it. Any other pair is not known to, and stays two
+/// edges.
+fn same_trace(a: &(Curve, (f64, f64)), b: &(Curve, (f64, f64)), tol: Tolerances) -> bool {
+    let near = |p: Point, q: Point| p.distance(q) <= tol.confusion();
+    let parallel =
+        |p: Direction, q: Direction| p.vector().cross(q.vector()).magnitude() <= tol.angular();
+    let middle = |(curve, (t0, t1)): &(Curve, (f64, f64))| curve.point_at(0.5 * (t0 + t1), tol);
+    if a == b {
+        return true;
+    }
+    match (&a.0, &b.0) {
+        (Curve::Line(_), Curve::Line(_)) => true,
+        (Curve::Circle(p), Curve::Circle(q)) => {
+            let (p, q) = (p.circle(), q.circle());
+            near(p.centre(), q.centre())
+                && (p.radius() - q.radius()).abs() <= tol.confusion()
+                && parallel(p.frame().z(), q.frame().z())
+                && matches!((middle(a), middle(b)), (Ok(m), Ok(k)) if near(m, k))
+        }
+        (Curve::Ellipse(p), Curve::Ellipse(q)) => {
+            let (p, q) = (p.ellipse(), q.ellipse());
+            near(p.centre(), q.centre())
+                && (p.major_radius() - q.major_radius()).abs() <= tol.confusion()
+                && (p.minor_radius() - q.minor_radius()).abs() <= tol.confusion()
+                && parallel(p.frame().z(), q.frame().z())
+                && parallel(p.frame().x(), q.frame().x())
+                && matches!((middle(a), middle(b)), (Ok(m), Ok(k)) if near(m, k))
+        }
+        (Curve::BSpline(p), Curve::BSpline(q)) => {
+            use ogeom_geom::Reversible as _;
+            let (lo, hi) = p.knots().domain();
+            let reversed = Curve::BSpline(p.clone()).reversed();
+            let alike = |p: &BSplineCurve, (r0, r1): (f64, f64)| {
+                let (pk, qk) = (p.knots().knots(), q.knots().knots());
+                pk.len() == qk.len()
+                    && pk
+                        .iter()
+                        .zip(qk)
+                        .all(|(x, y)| (x - y).abs() <= tol.parametric())
+                    && p.control_points().len() == q.control_points().len()
+                    && p.control_points()
+                        .iter()
+                        .zip(q.control_points())
+                        .all(|(x, y)| {
+                            near(x.point(), y.point())
+                                && (x.weight - y.weight).abs() <= 1e-12 * x.weight.abs().max(1.0)
+                        })
+                    && (r0 - b.1.0).abs() <= tol.parametric()
+                    && (r1 - b.1.1).abs() <= tol.parametric()
+            };
+            let Curve::BSpline(back) = &reversed else {
+                return false;
+            };
+            alike(p, a.1) || alike(back, (lo + hi - a.1.1, lo + hi - a.1.0))
+        }
+        _ => false,
     }
 }
 

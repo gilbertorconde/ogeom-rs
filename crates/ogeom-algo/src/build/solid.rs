@@ -183,6 +183,217 @@ pub fn make_solid(model: &mut Model, shells: &[Shape]) -> OgeomResult<Built> {
     Ok(Built::new(solid, history))
 }
 
+/// The solids closed `shells` bound, a cavity told from a part of its own
+/// by which way its faces face, each with the indices of its shells, its
+/// outer boundary first.
+///
+/// A file or a sewing hands over closed shells with nothing else saying
+/// which bounds a part and which a cavity in one. A shell is a void of
+/// another only where all of this holds:
+///
+/// - the two are shown not to meet: every face of one against every face
+///   of the other, their bounds lie apart, or every point near one stands
+///   off the plane, cylinder, cone, sphere or torus the other lies on by
+///   more than both faces' tolerances, or a plane stands between the two.
+///   A face is held for this near points and circles of its own: a planar
+///   face in the hull of its edges, a face on a cylinder or a cone between
+///   the circles where its edges' run along the axis ends, widened by
+///   their tolerance, and a cone face with its apex too where it may hold
+///   it, a sphere within
+///   its radius of its centre, a torus within its tube's radius of its core
+///   circle, a B-spline patch with positive weights in the hull of its
+///   control points, cut in two across its longer side up to 16 times
+///   where that does not show it, and a face on any other surface in its
+///   bound. Only the last moves with the axes rather than with the shells.
+///   A face whose numbers are not all finite is never shown apart;
+/// - the held shell's vertices lie in the other's bound, and a vertex of
+///   each run of its faces joined by edges classifies inside the other;
+/// - the shells holding it nest one inside the next, and the innermost of
+///   them is its parent;
+/// - its faces face into the volume it encloses, and its parent's face out
+///   of the volume the parent encloses.
+///
+/// Every other shell is the outer boundary of a solid of its own: one
+/// facing out, as a part lying inside another part's volume or cavity
+/// does; one that crosses or touches another, or that cannot be shown
+/// apart from it; and one whose facing cannot be read. A shell facing in
+/// that ends a solid of its own says so in [`NestedSolid::faced_in`]. Each
+/// solid is put together by [`make_solid`], which turns an outer shell to
+/// face out.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// `shells` is empty or holds something that is not a closed shell; as
+/// bounding and classification otherwise.
+pub fn nested_solids(
+    model: &mut Model,
+    shells: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<Vec<NestedSolid>> {
+    if shells.is_empty() {
+        ogeom_bail!(Construction, "there are no shells to make solids of");
+    }
+    for shell in shells {
+        if model.kind_of(shell)? != ShapeType::Shell || !is_shell_closed(model, shell)? {
+            ogeom_bail!(
+                Construction,
+                "a solid is bounded by closed shells, and this is not one"
+            );
+        }
+    }
+    let n = shells.len();
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    let facing = shells
+        .iter()
+        .map(|s| encloses_material(model, s))
+        .collect::<OgeomResult<Vec<_>>>()?;
+    // Only a shell facing in is ever a cavity: with none, nothing nests.
+    if n > 1 && facing.contains(&Some(false)) {
+        let bounds = shells
+            .iter()
+            .map(|s| crate::measure::shape_bounds(model, s, tol))
+            .collect::<OgeomResult<Vec<_>>>()?;
+        let corners = shells
+            .iter()
+            .map(|s| placed_vertices(model, s))
+            .collect::<OgeomResult<Vec<_>>>()?;
+        let mut walls: Vec<Option<Vec<super::apart::Wall>>> = vec![None; n];
+        // holds[i][j]: shell i is shown to hold shell j. A shell inside
+        // another has its vertices in the other's bound; its own bound may
+        // reach past it, held by a patch's control points.
+        let mut holds = vec![vec![false; n]; n];
+        for j in 0..n {
+            let within = |i: usize| {
+                corners[j]
+                    .iter()
+                    .all(|&(p, t)| bounds[i].distance_to(p) <= t + tol.confusion())
+            };
+            for i in (0..n).filter(|&i| i != j && within(i)) {
+                for k in [i, j] {
+                    if walls[k].is_none() {
+                        walls[k] = Some(super::apart::shell_walls(model, &shells[k], tol)?);
+                    }
+                }
+                let (Some(outer), Some(inner)) = (&walls[i], &walls[j]) else {
+                    continue;
+                };
+                holds[i][j] = super::apart::walls_apart(outer, inner, tol)
+                    && holds_shell(model, &shells[i], &shells[j], tol)?;
+            }
+        }
+        for j in 0..n {
+            let holders: Vec<usize> = (0..n).filter(|&i| holds[i][j]).collect();
+            // The innermost holder, held by every other holder.
+            let Some(&inner) = holders
+                .iter()
+                .find(|&&p| holders.iter().all(|&q| q == p || holds[q][p]))
+            else {
+                continue;
+            };
+            if facing[j] == Some(false) && facing[inner] == Some(true) {
+                parent[j] = Some(inner);
+            }
+        }
+    }
+    let mut solids = Vec::new();
+    for outer in (0..n).filter(|&i| parent[i].is_none()) {
+        let mut bounding = vec![outer];
+        bounding.extend((0..n).filter(|&j| parent[j] == Some(outer)));
+        let used: Vec<Shape> = bounding.iter().map(|&k| shells[k].clone()).collect();
+        let solid = make_solid(model, &used)?.shape;
+        solids.push(NestedSolid {
+            solid,
+            shells: bounding,
+            faced_in: facing[outer] == Some(false),
+        });
+    }
+    Ok(solids)
+}
+
+/// A solid [`nested_solids`] put together.
+#[derive(Debug, Clone)]
+pub struct NestedSolid {
+    /// The solid.
+    pub solid: Shape,
+    /// The indices of the shells bounding it, its outer boundary first.
+    pub shells: Vec<usize>,
+    /// Whether its outer shell faced into what it encloses as given, and
+    /// was turned to face out: a shell that could be a cavity but was not
+    /// shown to lie clear inside a shell facing out.
+    pub faced_in: bool,
+}
+
+/// Every vertex of `shell` where it stands, with its tolerance.
+fn placed_vertices(model: &Model, shell: &Shape) -> OgeomResult<Vec<(Point, f64)>> {
+    let mut out = Vec::new();
+    for vertex in ogeom_topo::explore_unique(model, shell, ShapeType::Vertex)? {
+        let Some(data) = model.node(&vertex).and_then(|n| n.data().as_vertex()) else {
+            ogeom_bail!(Dangling, "vertex is not in this model");
+        };
+        out.push((
+            vertex.transform(model.datums())?.apply(data.point),
+            data.tolerance.get(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Whether `inner`, shown not to meet `outer` anywhere, lies inside it: a
+/// vertex of each run of its faces joined by edges classifies inside, the
+/// first of the run's vertices that reads. A vertex on `outer`, outside
+/// it, or a run with none that reads, says no.
+fn holds_shell(model: &Model, outer: &Shape, inner: &Shape, tol: Tolerances) -> OgeomResult<bool> {
+    use crate::classify::{Containment, classify_in_solid_exact};
+    let faces = ogeom_topo::explore_unique(model, inner, ShapeType::Face)?;
+    let mut run: Vec<usize> = (0..faces.len()).collect();
+    fn root(run: &mut [usize], mut k: usize) -> usize {
+        while run[k] != k {
+            run[k] = run[run[k]];
+            k = run[k];
+        }
+        k
+    }
+    let mut by_edge: ogeom_core::FastMap<(ogeom_topo::TShapeId, ogeom_topo::Location), usize> =
+        ogeom_core::FastMap::default();
+    for (k, face) in faces.iter().enumerate() {
+        for edge in ogeom_topo::explore_unique(model, face, ShapeType::Edge)? {
+            let key = (edge.node(), edge.location().clone());
+            match by_edge.get(&key) {
+                Some(&other) => {
+                    let (a, b) = (root(&mut run, k), root(&mut run, other));
+                    run[a] = b;
+                }
+                None => {
+                    by_edge.insert(key, k);
+                }
+            }
+        }
+    }
+    let mut settled: ogeom_core::FastMap<usize, bool> = ogeom_core::FastMap::default();
+    for (k, face) in faces.iter().enumerate() {
+        let r = root(&mut run, k);
+        if settled.get(&r) == Some(&true) {
+            continue;
+        }
+        for (point, _) in placed_vertices(model, face)? {
+            match classify_in_solid_exact(model, outer, point, tol) {
+                Ok(Containment::In) => {
+                    settled.insert(r, true);
+                    break;
+                }
+                Ok(Containment::Out | Containment::On) => return Ok(false),
+                Err(ogeom_core::OgeomError::NotDone(_)) => {
+                    settled.entry(r).or_insert(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        settled.entry(r).or_insert(false);
+    }
+    Ok(!settled.is_empty() && settled.values().all(|&read| read))
+}
+
 /// The signed volume a closed shell's mesh encloses, positive where its
 /// faces face out; `None` for anything else: an open shell, one with an
 /// edge both its faces walk the same way (no whole turn makes it right),
