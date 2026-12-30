@@ -1254,3 +1254,214 @@ fn a_fitted_ring_wall_keeps_its_seam_sides_through_the_file() {
         assert!((end - next).magnitude() <= 1e-12, "{walk:?}");
     }
 }
+
+/// Each shape built, in a model of its own, by name: primitives, booleans,
+/// revolutions, a prism, a pipe, a round, and placements that mirror and
+/// scale.
+fn built_shapes() -> Vec<(&'static str, Model, Shape)> {
+    use ogeom::algo::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
+    use ogeom::math::{Axis, Transform, Vector};
+    let at = |x: f64, y: f64, z: f64| {
+        Frame::new(Point::new(x, y, z), Direction::Z, Direction::X, T).unwrap()
+    };
+    let quad = |model: &mut Model| {
+        let corners = [
+            Point::new(1.0, 0.0, 0.0),
+            Point::new(5.0, 0.0, 0.0),
+            Point::new(5.0, 3.0, 0.0),
+            Point::new(2.0, 6.0, 0.0),
+        ];
+        let wire = ogeom::algo::make_polygon(model, &corners, true, T)
+            .unwrap()
+            .shape;
+        let plane = ogeom::geom::PlaneSurface::new(ogeom::math::Plane::new(Frame::WORLD)).into();
+        ogeom::algo::make_face(model, plane, &[wire], T)
+            .unwrap()
+            .shape
+    };
+    let revolved = |model: &mut Model, angle: f64| {
+        let face = quad(model);
+        let axis = Axis::new(Point::ORIGIN, Direction::Y);
+        ogeom::algo::make_revolution(model, &face, axis, angle, T)
+            .unwrap()
+            .shape
+    };
+    let mut shapes: Vec<(&'static str, Model, Shape)> = Vec::new();
+    let mut add = |name: &'static str, build: &dyn Fn(&mut Model) -> Shape| {
+        let mut model = Model::new();
+        let shape = build(&mut model);
+        shapes.push((name, model, shape));
+    };
+    add("box", &|m| {
+        make_box(m, Frame::WORLD, (40.0, 30.0, 12.0), T)
+            .unwrap()
+            .shape
+    });
+    add("cylinder", &|m| {
+        make_cylinder(m, Frame::WORLD, 4.0, 14.0, T).unwrap().shape
+    });
+    add("cone", &|m| {
+        make_cone(m, Frame::WORLD, 5.0, 2.0, 10.0, T).unwrap().shape
+    });
+    add("sphere", &|m| {
+        make_sphere(m, Frame::WORLD, 6.0, T).unwrap().shape
+    });
+    add("torus", &|m| {
+        make_torus(m, Frame::WORLD, 10.0, 3.0, T).unwrap().shape
+    });
+    add("drilled", &|m| {
+        let block = make_box(m, Frame::WORLD, (40.0, 30.0, 12.0), T)
+            .unwrap()
+            .shape;
+        let bore = make_cylinder(m, at(30.0, 15.0, -1.0), 4.0, 14.0, T)
+            .unwrap()
+            .shape;
+        ogeom::boolean::cut(m, &block, &bore, T).unwrap().shape
+    });
+    add("coned", &|m| {
+        let block = make_box(m, Frame::WORLD, (40.0, 30.0, 12.0), T)
+            .unwrap()
+            .shape;
+        let cone = make_cone(m, at(12.0, 10.0, -1.0), 6.0, 2.0, 14.0, T)
+            .unwrap()
+            .shape;
+        ogeom::boolean::cut(m, &block, &cone, T).unwrap().shape
+    });
+    add("fused", &|m| {
+        let block = make_box(m, Frame::WORLD, (20.0, 20.0, 10.0), T)
+            .unwrap()
+            .shape;
+        let post = make_cylinder(m, at(10.0, 10.0, 5.0), 3.0, 12.0, T)
+            .unwrap()
+            .shape;
+        ogeom::boolean::fuse(m, &block, &post, T).unwrap().shape
+    });
+    add("revolved whole", &|m| revolved(m, core::f64::consts::TAU));
+    add("revolved two radians", &|m| revolved(m, 2.0));
+    add("prism", &|m| {
+        let face = quad(m);
+        ogeom::algo::make_prism(m, &face, Vector::new(0.0, 0.0, 7.0), T)
+            .unwrap()
+            .shape
+    });
+    add("pipe", &|m| {
+        let circle = ogeom::math::Circle::new(Frame::WORLD, 20.0, T).unwrap();
+        let spine = ogeom::algo::make_edge(
+            m,
+            ogeom::geom::CircleCurve::new(circle).into(),
+            (0.0, 2.0),
+            T,
+        )
+        .unwrap()
+        .shape;
+        ogeom::offset::make_pipe(m, &spine, 3.0, T).unwrap().shape
+    });
+    add("rounded", &|m| {
+        let block = make_box(m, Frame::WORLD, (20.0, 20.0, 10.0), T)
+            .unwrap()
+            .shape;
+        let edge = explore_unique(m, &block, ShapeType::Edge).unwrap()[0].clone();
+        ogeom::fillet::BlendRequest::new()
+            .round([edge], 2.0)
+            .build(m, &block, T)
+            .unwrap()
+            .shape
+    });
+    add("mirrored", &|m| {
+        let solid = revolved(m, 2.0);
+        let mirror = Transform::plane_mirror(Point::new(3.0, 0.0, 0.0), Direction::X);
+        m.placed(&solid, mirror)
+    });
+    add("scaled", &|m| {
+        let solid = make_cone(m, Frame::WORLD, 5.0, 2.0, 10.0, T).unwrap().shape;
+        let scale = Transform::scaling(Point::new(1.0, 0.0, 0.0), 2.0, T).unwrap();
+        m.placed(&solid, scale)
+    });
+    shapes
+}
+
+/// The `.brep` files the suites hold: the ones another application wrote,
+/// read by the format, and the ones 0.27.0 wrote for cones under trims and
+/// offsets, read deciding which way their trims run.
+fn fixtures() -> Vec<(&'static str, &'static str, bool)> {
+    macro_rules! cones {
+        ($($name:literal),*) => {
+            [$((
+                $name,
+                include_str!(concat!(
+                    "../../../ogeom-io/tests/io/brep_cone_trims/v0_27_0/",
+                    $name,
+                    ".brep"
+                )),
+                true,
+            )),*]
+        };
+    }
+    macro_rules! saved {
+        ($($name:literal),*) => {
+            [$(($name, include_str!(concat!("../saved_shapes/", $name, ".brp")), false)),*]
+        };
+    }
+    let mut all = Vec::new();
+    all.extend(cones!(
+        "apex",
+        "beside_bare",
+        "cut",
+        "mirrored",
+        "nested",
+        "offset",
+        "offset_trimmed",
+        "pair",
+        "rotated",
+        "scaled",
+        "steep",
+        "trimmed",
+        "trimmed_offset"
+    ));
+    all.extend(saved!(
+        "bored_block",
+        "mirrored_drill",
+        "padded_disc",
+        "padded_ell",
+        "placed_block"
+    ));
+    all
+}
+
+/// A file read and written again is the file it was read from, for each
+/// shape built and each file the suites hold: once text, every number the
+/// writer states is one the reader takes back as itself.
+#[test]
+fn a_file_read_and_written_again_is_the_file() {
+    for (name, text, detect) in fixtures() {
+        let (model, shape) = if detect {
+            let trims = ogeom::io::brep::ConeTrims::Detect;
+            let (m, s, _) = ogeom::io::brep::read_with_cone_trims(text, T, trims).unwrap();
+            (m, s)
+        } else {
+            ogeom::io::brep::read(text, T).unwrap()
+        };
+        let first = ogeom::io::brep::write(&model, &shape, T).unwrap();
+        let (back, read) = ogeom::io::brep::read(&first, T).unwrap();
+        let second = ogeom::io::brep::write(&back, &read, T).unwrap();
+        let moved = first
+            .lines()
+            .zip(second.lines())
+            .position(|(a, b)| a != b)
+            .map(|at| (at + 1, first.lines().nth(at), second.lines().nth(at)));
+        assert!(first == second, "{name}: line {moved:?} moves");
+    }
+    for (name, model, shape) in built_shapes() {
+        let first = ogeom::io::brep::write(&model, &shape, T).unwrap();
+        let (back, read) = ogeom::io::brep::read(&first, T).unwrap();
+        let second = ogeom::io::brep::write(&back, &read, T).unwrap();
+        let (back, read) = ogeom::io::brep::read(&second, T).unwrap();
+        let third = ogeom::io::brep::write(&back, &read, T).unwrap();
+        let moved = second
+            .lines()
+            .zip(third.lines())
+            .position(|(a, b)| a != b)
+            .map(|at| (at + 1, second.lines().nth(at), third.lines().nth(at)));
+        assert!(second == third, "{name}: line {moved:?} moves");
+    }
+}

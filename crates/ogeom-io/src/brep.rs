@@ -94,14 +94,15 @@
 //!
 //! ## What does not
 //!
-//! One thing the reader deliberately does *not* take on faith: whether an
-//! edge's representations agree on parameterization. That is a claim, the
-//! writing kernel's claim about its own data, and everything downstream
-//! relies on it, so it is measured here instead, each representation
-//! evaluated against the others at matched parameters and the claim
-//! re-established only where they actually land together. A file can
-//! therefore come back with the claim *established* where its writer never
-//! made it, which is the right direction to be wrong in.
+//! One thing the reader does not take on faith alone: whether an edge's
+//! representations agree on parameterization. Everything downstream
+//! relies on that claim, so an edge is read as making it where a closed
+//! form shows every chart, lifted and placed, within the edge's tolerance
+//! of its curve in space over the whole range (see `agree`), whatever the
+//! file says. Elsewhere the claim is the file's: an edge whose record makes
+//! it is read so unless one of nine stations across the range shows a
+//! chart off its curve, and an edge whose record does not is read so. A
+//! station can show curves apart; it never shows them together.
 //!
 //! Cached triangulations and the polygons that go with them are parsed and
 //! skipped rather than half-honoured: this kernel tessellates on demand and
@@ -1483,7 +1484,7 @@ fn ruling_scale(surface: &SurfaceGeometry) -> f64 {
 /// where a float past is a trim off its carrier, and refused: it is
 /// written the float nearer zero that does.
 fn along_ruling(v: f64, along: f64) -> f64 {
-    let mut stated = v / along;
+    let mut stated = read_back_by(v, along);
     if v.abs() <= REACH.1 {
         while (stated * along).abs() > REACH.1 {
             stated = if stated > 0.0 {
@@ -1494,6 +1495,86 @@ fn along_ruling(v: f64, along: f64) -> f64 {
         }
     }
     stated
+}
+
+/// The number the reader carries by `along` (a cone's [`ruling_scale`])
+/// onto `v` to the bit: of the floats `w` with `w * along == v`, the
+/// nearest to `v / along`, or `v / along` where none is within four units
+/// of it.
+///
+/// Divided out and multiplied back, `v` may land a unit off, and a file
+/// written, read and written again would then move each pass. With `along`
+/// at most one, a step of one unit in `w` moves `w * along` by at most a
+/// unit of `v` where the two share a binade, so rounding to the nearest
+/// skips no float there and some `w` lands on `v`, within a unit or two
+/// of `v / along`. Across a binade there may be none: the number written
+/// then reads back as some `v'`, and that same number lands on `v'`, so
+/// the next writing finds one and is the last to move.
+fn read_back_by(v: f64, along: f64) -> f64 {
+    let first = v / along;
+    if first * along == v {
+        return first;
+    }
+    let (mut down, mut up) = (first, first);
+    for _ in 0..4 {
+        (down, up) = (down.next_down(), up.next_up());
+        if down * along == v {
+            return down;
+        }
+        if up * along == v {
+            return up;
+        }
+    }
+    first
+}
+
+/// A chart curve whose `v` runs along a cone's axis, as it reads along the
+/// cone's ruling: each point's `v` is the number the reader carries back
+/// onto it by `along` ([`read_back_by`]), at the same parameters. A line is
+/// the spline of degree one between its ends; a trim follows its basis,
+/// either way along it.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) for a
+/// chart of another kind, which no curve here states stretched along `v`
+/// at the same parameters.
+fn along_ruling_chart(
+    curve: &PlanarCurve,
+    along: f64,
+    tol: Tolerances,
+) -> OgeomResult<PlanarCurve> {
+    let map = |p: Point2| Point2::new(p.x, read_back_by(p.y, along));
+    Ok(match curve {
+        PlanarCurve::Line(l) => {
+            let (a, b) = ogeom_geom::Curve2d::domain(l);
+            let knots = KnotVector::new(vec![a, a, b, b], 1)?;
+            let ends = vec![map(l.axis().point_at(a)), map(l.axis().point_at(b))];
+            BSpline2d::new(knots, ends, tol)?.into()
+        }
+        PlanarCurve::BSpline(b) => {
+            let control = b
+                .control_points()
+                .iter()
+                .map(|w| Weighted::new(map(w.point()), w.weight, tol))
+                .collect::<OgeomResult<Vec<_>>>()?;
+            BSpline2d::rational(b.knots().clone(), control)?.into()
+        }
+        PlanarCurve::Trimmed(t) => {
+            let (start, end) = ogeom_geom::Curve2d::domain(&**t);
+            let basis = along_ruling_chart(t.basis(), along, tol)?;
+            let trimmed: PlanarCurve = Trimmed2d::spanning(basis, start, end, tol)?.into();
+            if t.is_reversed() {
+                trimmed.reversed()
+            } else {
+                trimmed
+            }
+        }
+        _ => ogeom_bail!(
+            Construction,
+            "a chart curve of this kind has no image under an uneven stretch"
+        ),
+    })
 }
 
 /// [`ruling_scale`] for a face's surface read from a file stating its cone
@@ -1539,7 +1620,7 @@ fn chart(
     let mut chart = if along == 1.0 {
         Cow::Borrowed(geometry)
     } else {
-        Cow::Owned(geometry.stretched(1.0, 1.0 / along, tol)?)
+        Cow::Owned(along_ruling_chart(geometry, along, tol)?)
     };
     let moved = chart_shift(on, tol)?;
     if moved != Vector2::ZERO {
@@ -2161,7 +2242,7 @@ fn read_along(text: &str, tol: Tolerances, trims: Along) -> OgeomResult<(Model, 
         let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
             continue;
         };
-        let agrees = agree_on_parameter(&model, data, tol);
+        let agrees = agree_on_parameter(&model, data, built.claimed.contains(&edge.node()), tol);
         if let Some(NodeData::Edge(data)) = model.node_mut(edge).map(TShape::data_mut) {
             data.assert_same_parameter(agrees);
         }
@@ -2853,6 +2934,8 @@ struct Built {
     /// Surfaces a placement carries with a parameter of their chart
     /// rescaled ([`rescaled`]).
     scaled_surfaces: FastSet<SurfaceId>,
+    /// Edges whose record says their curves agree at each parameter.
+    claimed: FastSet<TShapeId>,
 }
 
 /// How a chart curve in the file reads on a surface as it is built here.
@@ -4425,7 +4508,7 @@ impl<'a> Cursor<'a> {
             }
             "Ed" => {
                 let tolerance = self.number()?;
-                let _same_parameter = self.flag()?;
+                let same_parameter = self.flag()?;
                 let _same_range = self.flag()?;
                 let degenerate = self.flag()?;
                 let mut data = EdgeData::new_in(model_tol);
@@ -4520,14 +4603,9 @@ impl<'a> Cursor<'a> {
                         ),
                     }
                 }
-                // The file states whether its representations agree on
-                // parameterization. That is the writer's claim about its own
-                // data, and it is checked here rather than believed: once the
-                // faces have bound the edge's charts, the representations are
-                // evaluated against each other, and the claim is only
-                // re-established when they actually agree.
-                data.assert_same_parameter(agree_on_parameter(model, &data, tol));
-                Record::Edge(Box::new(data), charts)
+                // Whether the curves agree is settled once the faces have
+                // bound the edge's charts ([`agree_on_parameter`]).
+                Record::Edge(Box::new(data), charts, same_parameter)
             }
             "Fa" => {
                 let _natural = self.flag()?;
@@ -4580,13 +4658,16 @@ impl<'a> Cursor<'a> {
 
         Ok(match data {
             Record::Vertex(data) => model.add_vertex(data),
-            Record::Edge(data, charts) => {
+            Record::Edge(data, charts, same_parameter) => {
                 // The file may list an edge's end before its start; an edge
                 // here holds its start first.
                 children.sort_by_key(|v| v.orientation() != Orientation::Forward);
                 let edge = model.add_edge(*data, &children)?;
                 if !charts.is_empty() {
                     built.charts.insert(edge.node(), charts);
+                }
+                if same_parameter {
+                    built.claimed.insert(edge.node());
                 }
                 edge
             }
@@ -4635,73 +4716,113 @@ impl<'a> Cursor<'a> {
 /// What a record turned out to be, before its children are known.
 enum Record {
     Vertex(VertexData),
-    /// The edge, with the charts it states for the faces to bind.
-    Edge(Box<EdgeData>, Vec<StatedChart>),
+    /// The edge, with the charts it states for the faces to bind and
+    /// whether the file says its curves agree at each parameter.
+    Edge(Box<EdgeData>, Vec<StatedChart>, bool),
     /// The face, with its surface and placement as the file numbers them.
     Face(Box<FaceData>, (usize, usize)),
     Container(ShapeType),
 }
 
-/// Whether an edge's representations land on the same point at the same
-/// parameter, which is what the same-parameter claim means.
+/// Whether an edge's curves are taken to agree at each parameter of its
+/// range, which is what the same-parameter claim means: each chart, lifted
+/// through its surface and carried where its use places it, within the
+/// edge's tolerance of the curve in space, the two matched end to end.
 ///
-/// Sampled: nine stations across the edge's own range, each read through
-/// every representation it carries, all held to the edge's stated tolerance.
-/// A file whose pcurve was fitted independently of its curve fails this, and
-/// it should: the claim is what every algorithm downstream relies on.
-fn agree_on_parameter(model: &Model, data: &EdgeData, tol: Tolerances) -> bool {
+/// Where a closed form shows it over the whole range ([`agree::proven`]),
+/// they agree, whatever the file says. Where it does not, the claim is the
+/// file's to make: an edge whose record says no is taken at its word, and
+/// one whose record says yes is held to it at nine stations across the
+/// range, any of which standing off refutes it. A station can show the
+/// curves apart, never together. An edge left with no chart, its charts
+/// bound by no face, has nothing here to show, and is as its record says.
+fn agree_on_parameter(model: &Model, data: &EdgeData, claimed: bool, tol: Tolerances) -> bool {
+    let charted = data
+        .representations
+        .iter()
+        .any(|r| matches!(r, EdgeRepr::PCurve { .. } | EdgeRepr::Seam { .. }));
+    if !charted {
+        return claimed && data.curve3d().is_some();
+    }
+    // The record of a chart bound at a placement states it where the
+    // edge's use there carries the curve; carried back, it is compared
+    // with the curve where the edge holds it.
+    let placements = |index: usize| -> Vec<Location> {
+        vec![
+            data.representations[index]
+                .location()
+                .map_or_else(Location::identity, Location::inverted),
+        ]
+    };
+    // The proof, the dearer of the two, is asked only where the record and
+    // the stations do not settle it.
+    (claimed && !apart_at_stations(model, data, tol))
+        || agree::proven(model, data, tol, &placements)
+}
+
+/// Whether one of nine stations across the edge's range, each read through
+/// every chart the edge carries (both sides of a seam), stands a chart off
+/// its curve in space by more than the edge's tolerance; or the edge has no
+/// curve in space, or a station cannot be read.
+fn apart_at_stations(model: &Model, data: &EdgeData, tol: Tolerances) -> bool {
     use ogeom_geom::Surface as _;
     let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
-        return false;
+        return true;
     };
     let Some(geometry) = model.geometry().curve(*curve) else {
-        return false;
+        return true;
     };
     let allowed = data.tolerance.get().max(tol.confusion());
     for representation in &data.representations {
+        let (charts, prange, surface) = match representation {
+            EdgeRepr::PCurve {
+                curve,
+                range,
+                surface,
+                ..
+            } => ([Some(*curve), None], *range, *surface),
+            EdgeRepr::Seam {
+                forward,
+                reversed,
+                range,
+                surface,
+                ..
+            } => ([Some(*forward), Some(*reversed)], *range, *surface),
+            _ => continue,
+        };
         // A chart bound to the edge's use at a placement follows the curve
         // carried there.
         let Ok(moved) = representation
             .location()
             .map_or(Ok(Transform::IDENTITY), |l| l.composed(model.datums()))
         else {
-            return false;
+            return true;
         };
-        let (pcurve, prange, surface) = match representation {
-            EdgeRepr::PCurve {
-                curve,
-                range,
-                surface,
-                ..
-            } => (*curve, *range, *surface),
-            EdgeRepr::Seam {
-                forward,
-                range,
-                surface,
-                ..
-            } => (*forward, *range, *surface),
-            _ => continue,
+        let Some(on) = model.geometry().surface(surface) else {
+            return true;
         };
-        let (Some(chart), Some(on)) = (
-            model.geometry().pcurve(pcurve),
-            model.geometry().surface(surface),
-        ) else {
-            return false;
-        };
-        for k in 0..=8 {
-            let f = f64::from(k) / 8.0;
-            let t = (range.1 - range.0).mul_add(f, range.0);
-            let pt = (prange.1 - prange.0).mul_add(f, prange.0);
-            let (Ok(at), Ok(uv)) = (geometry.point_at(t, tol), chart.point_at(pt, tol)) else {
-                return false;
+        for chart in charts.into_iter().flatten() {
+            let Some(chart) = model.geometry().pcurve(chart) else {
+                return true;
             };
-            let Ok(lifted) = on.point_at(uv.x, uv.y, tol) else {
-                return false;
+            let off = |k: u32| {
+                let f = f64::from(k) / 8.0;
+                let t = (range.1 - range.0).mul_add(f, range.0);
+                let pt = (prange.1 - prange.0).mul_add(f, prange.0);
+                let (Ok(at), Ok(uv)) = (geometry.point_at(t, tol), chart.point_at(pt, tol)) else {
+                    return true;
+                };
+                // A distance that is no number is no agreement.
+                let within = |lifted: Point| {
+                    let apart = lifted.distance(moved.apply(at));
+                    apart.is_finite() && apart <= allowed
+                };
+                !on.point_at(uv.x, uv.y, tol).is_ok_and(within)
             };
-            if lifted.distance(moved.apply(at)) > allowed {
-                return false;
+            if (0..=8).any(off) {
+                return true;
             }
         }
     }
-    true
+    false
 }

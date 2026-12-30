@@ -631,3 +631,33 @@ fn an_edge_that_leaves_its_curve_only_between_its_ends_is_refused_by_name() {
         "{refusal}"
     );
 }
+
+/// Each file 0.27.0 wrote, read deciding its cone trims and then written
+/// and read again, holds the volume of its frusta in closed form either
+/// time, as measured: a face on a trimmed cone, or on an offset of one, is
+/// integrated on the cone it is at every parameter, whichever way its
+/// charts are written.
+#[test]
+fn a_file_read_deciding_its_trims_and_written_again_keeps_its_volume() {
+    let measured = |model: &Model, shape: &Shape, what: &str| {
+        let found = ogeom_algo::volume_properties(model, shape, Deflection::default(), T).unwrap();
+        assert_eq!(found.deflection, 0.0, "{what}: integrated, not meshed");
+        found.mass
+    };
+    let mut expected: Vec<(&str, f64)> = CASES
+        .iter()
+        .map(|c| (c.name, shapes::volume(c.base, c.top, c.height, c.place)))
+        .collect();
+    for (name, (b0, t0, h0, _), (b1, t1, h1, _)) in compounds() {
+        let both =
+            shapes::volume(b0, t0, h0, Place::None) + shapes::volume(b1, t1, h1, Place::None);
+        expected.push((name, both));
+    }
+    for (name, volume) in expected {
+        let (model, shape, _) = detected(older(name));
+        assert_volume(measured(&model, &shape, name), volume, name);
+        let text = ogeom_io::brep::write(&model, &shape, T).unwrap();
+        let (model, shape) = ogeom_io::brep::read(&text, T).unwrap();
+        assert_volume(measured(&model, &shape, name), volume, name);
+    }
+}

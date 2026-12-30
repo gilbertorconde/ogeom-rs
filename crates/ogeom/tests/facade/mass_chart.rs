@@ -810,8 +810,35 @@ fn a_face_whose_integral_does_not_settle_leaves_only_itself_to_the_mesh() {
     );
 }
 
-/// A cylinder whose top cap stands on an offset of the plane below it: the
-/// same plane, the same chart, but a surface no closed form speaks for.
+/// `plane` as a patch of degree one over its chart's square from -50 to
+/// 50: a plane's points are affine in its chart, so the patch through the
+/// square's corners is the plane at the same parameters. An offset of it
+/// is a surface no closed form here speaks for.
+fn flat_patch(plane: &ogeom::geom::SurfaceGeometry) -> ogeom::geom::SurfaceGeometry {
+    use ogeom::geom::{BSplineSurface, Surface as _, SurfaceGeometry};
+    use ogeom::math::{ControlGrid, KnotVector};
+    let corner = |u: f64, v: f64| plane.point_at(u, v, T).unwrap();
+    let points = vec![
+        corner(-50.0, -50.0),
+        corner(-50.0, 50.0),
+        corner(50.0, -50.0),
+        corner(50.0, 50.0),
+    ];
+    let knots = || KnotVector::new(vec![-50.0, -50.0, 50.0, 50.0], 1).unwrap();
+    SurfaceGeometry::BSpline(
+        BSplineSurface::new(
+            knots(),
+            knots(),
+            &ControlGrid::new(points, 2, 2).unwrap(),
+            T,
+        )
+        .unwrap(),
+    )
+}
+
+/// A cylinder whose top cap stands on an offset of a patch through the
+/// plane below it: the same plane, the same chart, but a surface no closed
+/// form speaks for.
 /// Only the cap is meshed, closed against its rim's arc, and every other
 /// face keeps its closed form: the whole solid meshed at the default chord
 /// reads the cylinder's side 0.6% short, and an embossed feature's few
@@ -837,9 +864,11 @@ fn a_face_no_closed_form_speaks_for_leaves_only_itself_to_the_mesh() {
     let id = model.node(&top).unwrap().data().as_face().unwrap().surface;
     let plane = model.geometry().surface(id).unwrap().clone();
     let normal = plane.normal_at(0.0, 0.0, T).unwrap().vector();
-    let below = plane
-        .transformed(&ogeom::math::Transform::translation(normal * -1.0), T)
-        .unwrap();
+    let below = flat_patch(
+        &plane
+            .transformed(&ogeom::math::Transform::translation(normal * -1.0), T)
+            .unwrap(),
+    );
     *model.geometry_mut().surface_mut(id).unwrap() =
         SurfaceGeometry::Offset(Box::new(OffsetSurface::new(below, 1.0).unwrap()));
 
@@ -853,7 +882,8 @@ fn a_face_no_closed_form_speaks_for_leaves_only_itself_to_the_mesh() {
 }
 
 /// A slab ten by ten and five hundredths of a micron to a hundredth
-/// thick, one of whose side faces stands on an offset of its plane: a
+/// thick, one of whose side faces stands on an offset of a patch through
+/// its plane: a
 /// face no closed form speaks for, thinner than a tenth of the chord it is
 /// meshed at. Measured on its own mesh, the slab is ten by ten by its
 /// thickness at the default chord and a tenth of it alike. Drawn as the
@@ -882,9 +912,11 @@ fn a_face_thinner_than_its_chord_measured_on_its_mesh_keeps_its_flux() {
         let id = model.node(&side).unwrap().data().as_face().unwrap().surface;
         let plane = model.geometry().surface(id).unwrap().clone();
         let normal = plane.normal_at(0.0, 0.0, T).unwrap().vector();
-        let below = plane
-            .transformed(&ogeom::math::Transform::translation(normal * -1.0), T)
-            .unwrap();
+        let below = flat_patch(
+            &plane
+                .transformed(&ogeom::math::Transform::translation(normal * -1.0), T)
+                .unwrap(),
+        );
         *model.geometry_mut().surface_mut(id).unwrap() =
             SurfaceGeometry::Offset(Box::new(OffsetSurface::new(below, 1.0).unwrap()));
 
@@ -991,5 +1023,96 @@ fn a_spline_drum_stated_whole_turns_off_its_window_measures_as_at_home() {
             (got - want).abs() < 1e-9 * want,
             "{name}: {got} against {want}"
         );
+    }
+}
+
+/// Every face of a ball, a ring and a bored drum restated on a trim of its
+/// surface, and on an offset by `d` of the surface standing `-d` off it,
+/// keeps the closed form of its own surface: the solid's volume, centre
+/// and area as before, at no deflection.
+#[test]
+fn faces_restated_on_trims_and_offsets_of_their_surfaces_measure_in_closed_form() {
+    use ogeom::geom::{OffsetSurface, Surface as _, SurfaceGeometry, TrimmedSurface};
+
+    let window = |(a, b): (f64, f64)| (a.max(-50.0), b.min(50.0));
+    let trimmed = |surface: &SurfaceGeometry| -> SurfaceGeometry {
+        let (u, v) = surface.domain();
+        SurfaceGeometry::Trimmed(Box::new(
+            TrimmedSurface::new(surface.clone(), window(u), window(v), T).unwrap(),
+        ))
+    };
+    let offset = |surface: &SurfaceGeometry, d: f64| -> SurfaceGeometry {
+        let basis = OffsetSurface::new(surface.clone(), -d)
+            .unwrap()
+            .analytic(T)
+            .unwrap()
+            .unwrap();
+        SurfaceGeometry::Offset(Box::new(OffsetSurface::new(basis, d).unwrap()))
+    };
+
+    let at = Frame::about(Point::new(1.0, -2.0, 3.0), ogeom::math::Direction::Z);
+    type Make = fn(&mut Model, Frame) -> Shape;
+    let ball: Make = |m, at| ogeom::algo::make_sphere(m, at, 3.0, T).unwrap().shape;
+    let ring: Make = |m, at| ogeom::algo::make_torus(m, at, 5.0, 1.5, T).unwrap().shape;
+    let bored: Make = |m, at| {
+        let drum = ogeom::algo::make_cylinder(m, at, 4.0, 2.0, T)
+            .unwrap()
+            .shape;
+        let below = Frame::about(at.origin() - Vector::new(0.0, 0.0, 1.0), at.z());
+        let bore = ogeom::algo::make_cylinder(m, below, 1.5, 4.0, T)
+            .unwrap()
+            .shape;
+        ogeom::boolean::cut(m, &drum, &bore, T).unwrap().shape
+    };
+    // The volume, the area, and the centre's height over the frame.
+    let cases = [
+        ("ball", ball, 36.0 * PI, 36.0 * PI, 0.0),
+        (
+            "ring",
+            ring,
+            2.0 * PI * PI * 5.0 * 2.25,
+            4.0 * PI * PI * 7.5,
+            0.0,
+        ),
+        (
+            "bored drum",
+            bored,
+            2.0 * PI * (16.0 - 2.25),
+            2.0 * PI * (16.0 - 2.25) + 4.0 * PI * 5.5,
+            1.0,
+        ),
+    ];
+    for (name, make, volume, area, height) in cases {
+        for (how, d) in [
+            ("trim", 0.0),
+            ("offset", 0.75),
+            ("offset", -1.0),
+            ("both", 0.5),
+        ] {
+            let mut model = Model::new();
+            let solid = make(&mut model, at);
+            let ids: Vec<_> = model.geometry().surfaces().map(|(id, _)| id).collect();
+            for id in ids {
+                let surface = model.geometry().surface(id).unwrap().clone();
+                let restated = match how {
+                    "trim" => trimmed(&surface),
+                    "offset" => offset(&surface, d),
+                    _ => trimmed(&offset(&surface, d)),
+                };
+                *model.geometry_mut().surface_mut(id).unwrap() = restated;
+            }
+            let v = volume_properties(&model, &solid, Deflection::default(), T).unwrap();
+            let s = surface_properties(&model, &solid, Deflection::default(), T).unwrap();
+            let case = format!("{name}, {how} {d}");
+            assert_eq!((v.deflection, s.deflection), (0.0, 0.0), "{case}");
+            assert!(
+                (v.mass - volume).abs() < 1e-10 * volume,
+                "{case}: {}",
+                v.mass
+            );
+            assert!((s.mass - area).abs() < 1e-10 * area, "{case}: {}", s.mass);
+            let centre = Point::new(1.0, -2.0, 3.0 + height);
+            assert!(v.centre.distance(centre) < 1e-10, "{case}: {:?}", v.centre);
+        }
     }
 }

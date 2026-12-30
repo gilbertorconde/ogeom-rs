@@ -9,8 +9,10 @@
 //!
 //! Area and volume are integrated on the exact surfaces first. A face on a
 //! plane, cylinder, cone, sphere or torus bounded by a chart rectangle or a
-//! full circle has a closed form; any other face with pcurves is integrated
-//! round its chart boundary by Green's theorem. Either way the result
+//! full circle has a closed form, and so does one on a trim of such a
+//! surface, or on an offset that is one at every parameter of the face; any
+//! other face with pcurves is integrated round its chart boundary by
+//! Green's theorem. Either way the result
 //! reports a deflection of zero: exact to rounding where the pcurves are
 //! the edges' own curves on the surface, and within what the edges'
 //! stated tolerances allow where a pcurve was fitted to its edge.
@@ -1554,9 +1556,13 @@ fn exact_face(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Optio
     let NodeData::Face(data) = node.data() else {
         return Ok(None);
     };
-    let Some(surface) = model.geometry().surface(data.surface) else {
+    let Some(stored) = model.geometry().surface(data.surface) else {
         return Ok(None);
     };
+    let Some(surface) = integrated_as(model, face, stored, tol)? else {
+        return Ok(None);
+    };
+    let surface = surface.as_ref();
     let analytic = matches!(
         surface,
         ogeom_geom::SurfaceGeometry::Plane(_)
@@ -1595,7 +1601,7 @@ fn exact_face(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Optio
     // nothing to integrate where it is not.
     if wires.is_empty() {
         use ogeom_geom::Surface as _;
-        let ((u0, u1), (v0, v1)) = surface.domain();
+        let ((u0, u1), (v0, v1)) = stored.domain();
         if ![u0, u1, v0, v1].iter().all(|x| x.is_finite()) {
             return Ok(None);
         }
@@ -1634,6 +1640,51 @@ fn exact_face(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Optio
         }
     }
     Ok(Some(regions))
+}
+
+/// The surface a face's region is integrated on: its own, or, where that is
+/// a trim, the surface trimmed, the same at every parameter of the window;
+/// and where it is an offset, the analytic surface the offset is at every
+/// parameter of the face ([`crate::offset_spelling_on_face`]), or `None`
+/// where there is none.
+fn integrated_as<'a>(
+    model: &Model,
+    face: &Shape,
+    surface: &'a ogeom_geom::SurfaceGeometry,
+    tol: Tolerances,
+) -> OgeomResult<Option<std::borrow::Cow<'a, ogeom_geom::SurfaceGeometry>>> {
+    use std::borrow::Cow;
+    Ok(match surface {
+        ogeom_geom::SurfaceGeometry::Trimmed(t) => integrated_as(model, face, t.basis(), tol)?,
+        // Spelled over its window, or, on a cone whose window spans its
+        // apex, over the face's charts on the surface as stored.
+        ogeom_geom::SurfaceGeometry::Offset(o) => {
+            let spelled = match o.analytic(tol)? {
+                Some(spelled) => Some(spelled),
+                None if on_a_cone(o.basis()) => {
+                    let unplaced = face.located(ogeom_topo::Location::identity());
+                    crate::offset_spelling_on_face(model, &unplaced, o, tol)?
+                }
+                None => None,
+            };
+            match spelled {
+                Some(spelled) => integrated_as(model, face, &spelled, tol)?
+                    .map(|found| Cow::Owned(found.into_owned())),
+                None => None,
+            }
+        }
+        other => Some(Cow::Borrowed(other)),
+    })
+}
+
+/// Whether a surface is a cone under trims and offsets.
+fn on_a_cone(surface: &ogeom_geom::SurfaceGeometry) -> bool {
+    match surface {
+        ogeom_geom::SurfaceGeometry::Cone(_) => true,
+        ogeom_geom::SurfaceGeometry::Trimmed(t) => on_a_cone(t.basis()),
+        ogeom_geom::SurfaceGeometry::Offset(o) => on_a_cone(o.basis()),
+        _ => false,
+    }
 }
 
 /// An edge or face occurrence: its node at its placement.
