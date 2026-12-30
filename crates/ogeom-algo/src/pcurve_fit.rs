@@ -334,17 +334,20 @@ pub fn fit_projected_pcurve_aimed(
     // and an edge across the patch fits as a single point. What makes a
     // direction degenerate is that crossing the whole of it moves the point
     // less than a micron; that question has an answer in length, and only
-    // in length.
+    // in length. On a curve shorter than ten microns the length is a tenth
+    // of the curve's own: round a ring a micron long, crossing the whole of
+    // `u` moves the point the ring's length, and its `u` is no noise.
     let (u_span, _) = {
         let ((ua, ub), (va, vb)) = surface.domain();
         (ub - ua, vb - va)
     };
+    let collapsed = (tol.confusion() * 1e4).min(space_run * 0.1);
     let weak: Vec<bool> = trace
         .iter()
         .map(|uv| {
             surface
                 .d1_at(uv.x, uv.y, tol)
-                .is_ok_and(|(du, _)| du.magnitude() * u_span < tol.confusion() * 1e4)
+                .is_ok_and(|(du, _)| du.magnitude() * u_span < collapsed)
         })
         .collect();
     if weak.iter().all(|w| *w) && !weak.is_empty() {
@@ -501,7 +504,7 @@ pub fn fit_projected_pcurve_aimed(
             }
             if surface
                 .d1_at(uv.x, uv.y, tol)
-                .is_ok_and(|(du, _)| du.magnitude() * u_span < tol.confusion() * 1e4)
+                .is_ok_and(|(du, _)| du.magnitude() * u_span < collapsed)
             {
                 uv.x = 0.5 * (before.x + after.x);
             }

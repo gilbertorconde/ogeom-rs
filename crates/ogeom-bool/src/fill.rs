@@ -357,6 +357,36 @@ pub(crate) fn met_before_settling() -> std::sync::Arc<MetBefore> {
         .unwrap_or_default()
 }
 
+/// The extent, in the model's least tolerances, from which a solid's hugs
+/// and welds take their ordinary widths: ten micrometres in millimetres.
+pub(crate) const HUG_FULL_EXTENT: f64 = 1e5;
+
+/// The share of their ordinary width that the hugs, the welds and the
+/// chart images of fitted sections take between `ga` and `gb`: one where
+/// both solids are ten micrometres across or more in the model's unit, at
+/// whatever scale `tol` is read, or where a hundredth of the smaller is at
+/// least the ordinary thousand confusion distances; below, the share that
+/// holds the width to a hundredth of the smaller solid, never under ten
+/// confusion distances. A fixed width would take a section across a ball
+/// a fraction of a micrometre across, all of it that near the ball's seam,
+/// for a run along the seam. A boolean asked again at a looser reading of
+/// the tolerances, for what its operands state, wants the wider widths
+/// that reading gives on any part of ordinary size.
+pub(crate) fn hug_share(ga: &GSolid, gb: &GSolid, tol: Tolerances) -> f64 {
+    let floor = tol.confusion() * 1e3;
+    let smaller = ga.extent.min(gb.extent);
+    let wanted = smaller * (1e3 / HUG_FULL_EXTENT);
+    if smaller >= HUG_FULL_EXTENT * tol.least_tolerance()
+        || wanted >= floor
+        || wanted.is_nan()
+        || wanted <= 0.0
+    {
+        1.0
+    } else {
+        wanted.max(tol.confusion() * 1e1) / floor
+    }
+}
+
 /// The sections between two gathered solids, with the paves they put on
 /// boundary edges. With `apart`, a crossing a touch would snap onto a
 /// corner vertex is kept where the edge pierces the other face instead,
@@ -385,6 +415,7 @@ pub(crate) fn fill(
     // Read here, on the caller's thread: the sections are paved on worker
     // threads, which do not share it.
     let within_stated = crate::pieces::stated();
+    let hug_share = hug_share(ga, gb, tol);
     let mut sections: Vec<SectionRec> = Vec::new();
     let mut contacts: Vec<ContactRec> = Vec::new();
     let mut tangents: Vec<TangentRec> = Vec::new();
@@ -1099,7 +1130,7 @@ pub(crate) fn fill(
                                 if let Some(pc) = have {
                                     return Ok(Some((pc.clone(), 0.0)));
                                 }
-                                fitted_image(&sc.curve, surface, options.tolerance, tol)
+                                fitted_image(&sc.curve, surface, options.tolerance, hug_share, tol)
                             };
                                 if let (Some((pa, ea)), Some((pb, eb))) = (
                                     image(&fa.surface, sc.on_a.as_ref())?,
@@ -2337,7 +2368,7 @@ pub(crate) fn fill(
             // included, and a section leaving a rim it touches parts from it
             // by more than that well inside the loose width.
             let hug_floor = if section.tolerance > 0.0 && !at_stated {
-                tol.confusion() * 1e3
+                tol.confusion() * 1e3 * hug_share
             } else {
                 tol.confusion() * 10.0
             };

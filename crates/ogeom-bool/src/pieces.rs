@@ -1368,10 +1368,13 @@ pub(crate) fn tangential(
 /// own parameters from its points inverted on the surface, with the
 /// distance the image honestly sits off the curve, or nothing, when the
 /// fit misses its budget by more than a chart's swing beside a pole allows.
+/// `share` is the part of that allowance the solids' sizes leave
+/// ([`crate::fill::hug_share`]).
 pub(crate) fn fitted_image(
     curve: &Curve,
     surface: &SurfaceGeometry,
     budget: f64,
+    share: f64,
     tol: Tolerances,
 ) -> OgeomResult<Option<(PlanarCurve, f64)>> {
     use ogeom_geom::Surface as _;
@@ -1521,8 +1524,43 @@ pub(crate) fn fitted_image(
     }
     let params: Vec<f64> = samples.iter().map(|(t, _)| *t).collect();
     let image: Vec<Point2> = samples.iter().map(|(_, p)| *p).collect();
-    let fitted =
-        ogeom_geom::fit::fit_points_2d_at(&params, &image, 3, tol.confusion() * 10.0, tol)?;
+    // The fit is asked in the chart's own units, on a ball or drum radians
+    // each its radius long in space; the honest error is read in space.
+    // Between solids too small for the ordinary allowance it is held to
+    // their share of it, and a fit within the ordinary allowance but past
+    // that share is asked again, tighter in the chart by as much as it
+    // missed.
+    let ordinary = budget.max(tol.confusion() * 1e3);
+    let accept = budget.max(tol.confusion() * 1e3 * share);
+    let mut asked = tol.confusion() * 10.0;
+    for _ in 0..3 {
+        let Some((planar, off)) = image_off(curve, surface, &params, &image, asked, tol)? else {
+            return Ok(None);
+        };
+        if off <= accept {
+            return Ok(Some((planar, off)));
+        }
+        if off > ordinary {
+            return Ok(None);
+        }
+        asked *= 0.5 * accept / off;
+    }
+    Ok(None)
+}
+
+/// The image fitted through `image` at `params` to `asked` in the chart,
+/// and how far it honestly sits off `curve` in space, or nothing where it
+/// leaves the chart between its samples.
+fn image_off(
+    curve: &Curve,
+    surface: &SurfaceGeometry,
+    params: &[f64],
+    image: &[Point2],
+    asked: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<(PlanarCurve, f64)>> {
+    use ogeom_geom::Surface as _;
+    let fitted = ogeom_geom::fit::fit_points_2d_at(params, image, 3, asked, tol)?;
     let planar: PlanarCurve = fitted.curve.into();
     // The honest error is in space: the surface read through the image
     // against the curve itself, between the samples as well as at them.
@@ -1567,14 +1605,11 @@ pub(crate) fn fitted_image(
     }
     ogeom_core::diag!(
         Channel::Wire,
-        "IMAGE FIT: image off the curve by {off:.2e} against {:.2e} (fit error {:.2e} met {})",
-        budget.max(tol.confusion() * 1e3),
+        "IMAGE FIT: image off the curve by {off:.2e}, asked {:.2e} in the chart (fit error {:.2e} met {})",
+        asked,
         fitted.error,
         fitted.met
     );
-    if off > budget.max(tol.confusion() * 1e3) {
-        return Ok(None);
-    }
     Ok(Some((planar, off)))
 }
 

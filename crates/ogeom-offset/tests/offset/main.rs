@@ -34,6 +34,7 @@ mod text_faces;
 mod thick_both_sides;
 mod thick_cone;
 mod thick_sheet;
+mod tiny_parts;
 mod twice_rounded;
 mod two_rails;
 mod unfold;

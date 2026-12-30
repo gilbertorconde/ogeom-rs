@@ -1785,7 +1785,7 @@ fn general_draft(
         let p = surface.point_at(u, v, tol)?;
         let (du, dv) = surface.d1_at(u, v, tol)?;
         let raw = du.cross(dv);
-        if raw.magnitude() <= tol.confusion() {
+        if ogeom_geom::tangents_collapse(du, dv, tol) {
             ogeom_bail!(Construction, "the drafted face has no normal on its hinge");
         }
         let outward = raw / raw.magnitude() * sign;

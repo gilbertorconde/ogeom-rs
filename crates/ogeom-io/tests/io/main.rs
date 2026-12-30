@@ -27,6 +27,7 @@ mod step_units;
 mod step_views;
 mod threemf_document;
 mod threemf_items;
+mod tiny_parts;
 
 /// The message of a refused read, the refusal being of the kind named.
 trait Refusal {

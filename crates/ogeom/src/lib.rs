@@ -159,7 +159,8 @@ pub mod geom {
         RevolutionSurface, SphereSurface, Surface, SurfaceCurvature, SurfaceGeometry, SurfaceJet,
         SurfaceKind, SurfaceProjection, SurfaceSeeds, TorusSurface, Transformable, Trig2d,
         Trimmed2d, TrimmedCurve, TrimmedSurface, carried, convert, curve, curve2d, fit, project,
-        project_on_surface, project_on_surface_from, surface, tangent_angle, traits,
+        project_on_surface, project_on_surface_from, surface, tangent_angle, tangents_collapse,
+        traits,
     };
 }
 

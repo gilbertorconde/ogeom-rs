@@ -77,7 +77,7 @@ fn jet(surface: &SurfaceGeometry, at: (f64, f64), tol: Tolerances) -> Option<Jet
     } = surface.jet_at(at.0, at.1, tol).ok()?;
     let cross = du.cross(dv);
     let area = cross.magnitude();
-    if area.is_nan() || area <= tol.confusion() {
+    if area.is_nan() || ogeom_geom::tangents_collapse(du, dv, tol) {
         return None;
     }
     Some(Jet {

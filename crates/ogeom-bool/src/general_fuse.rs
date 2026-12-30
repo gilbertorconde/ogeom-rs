@@ -166,6 +166,9 @@ fn fused_as(
         same_b,
         hugs,
     ) = fill(&ga, &gb, false, apart, neighbours.as_deref(), tol)?;
+    // The share of their ordinary widths the welds of fitted sections
+    // take, as the hugs between these solids do.
+    let hug_share = crate::fill::hug_share(&ga, &gb, tol);
     if operands == Operands::SheetBySheet && same_a.iter().any(|partners| !partners.is_empty()) {
         ogeom_bail!(
             NotDone,
@@ -1022,9 +1025,9 @@ fn fused_as(
                 } else if stated {
                     on_face
                         .fold(0.0_f64, |acc, s| acc.max(honest(s.tolerance, tol)))
-                        .min(tol.confusion() * 1e3)
+                        .min(tol.confusion() * 1e3 * hug_share)
                 } else if on_face.count() > 0 {
-                    tol.confusion() * 1e3
+                    tol.confusion() * 1e3 * hug_share
                 } else {
                     0.0
                 }

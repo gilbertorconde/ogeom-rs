@@ -470,7 +470,13 @@ fn on_one_already(
 }
 
 /// Whether a traced branch runs along a tangency of the two surfaces:
-/// their normals parallel, sampled along its length.
+/// their normals parallel, sampled along its length. A sample where
+/// either surface has no normal is passed over: on a surface that is its
+/// own geometry, where its tangents collapse as
+/// [`ogeom_geom::tangents_collapse`] says, so a torus a millimetre across
+/// has its normals as a larger one does; on a patch, an offset or a sweep
+/// of a spline, where their cross product is within the confusion
+/// distance.
 fn branch_is_tangential(
     a: &SurfaceGeometry,
     b: &SurfaceGeometry,
@@ -482,7 +488,8 @@ fn branch_is_tangential(
     if count == 0 {
         return Ok(true);
     }
-    let exact = exact_surface(a) && exact_surface(b);
+    let (own_a, own_b) = (exact_surface(a), exact_surface(b));
+    let exact = own_a && own_b;
     for k in 0..5 {
         let i = ((k * (count - 1)) / 4).min(count - 1);
         let (ua, va) = branch.on_a[i];
@@ -492,7 +499,14 @@ fn branch_is_tangential(
         let na = dau.cross(dav);
         let nb = dbu.cross(dbv);
         let (ma, mb) = (na.magnitude(), nb.magnitude());
-        if ma <= tol.confusion() || mb <= tol.confusion() {
+        let collapse = |own: bool, du, dv, m: f64| {
+            if own {
+                ogeom_geom::tangents_collapse(du, dv, tol)
+            } else {
+                m <= tol.confusion()
+            }
+        };
+        if collapse(own_a, dau, dav, ma) || collapse(own_b, dbu, dbv, mb) {
             continue;
         }
         // The threshold carries the fitted world: a blend surface within a
