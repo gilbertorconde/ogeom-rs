@@ -274,7 +274,11 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
                 break;
             }
             let gap = junctions[i].at.distance(junctions[j].at)
-                - (junctions[i].reach + junctions[j].reach);
+                - if stated() {
+                    junctions[i].reach.max(junctions[j].reach)
+                } else {
+                    junctions[i].reach + junctions[j].reach
+                };
             if gap <= 0.0 {
                 pairs.push((gap, i.min(j), i.max(j)));
             }
@@ -450,7 +454,7 @@ pub(crate) fn pave_junctions(
         // on either side of the edge.
         let tolerant = e.tolerance > tol.confusion() * 1e2;
         let floor = if tolerant {
-            e.tolerance * 2.0
+            e.tolerance * if stated() { 1.0 } else { 2.0 }
         } else {
             e.tolerance
         }
@@ -1739,6 +1743,55 @@ thread_local! {
     /// its area. Off but for the attempt after kept pieces fail to close.
     /// Read once per boolean on the calling thread.
     pub(crate) static PROBE_AT_CENTRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether two features are one only within the looser of what each
+    /// states (see [`stated`]). On for the first attempt [`settled`] makes,
+    /// off elsewhere. Read on the calling thread.
+    static STATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether an attempt [`settled`] made at the confusion as given kept a
+    /// piece: one that reads clear of the other solid by more than either
+    /// states. Read by the retries at a wider confusion.
+    static KEPT_AS_GIVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The sum of the loosest tolerance each operand's faces state, for the
+    /// run [`at_summed`] makes; zero outside a run of [`settled`].
+    static SUMMED: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// What the run at [`SUMMED`] gave within this run of [`settled`]:
+    /// `None` before it is made, `Some(refused)` after.
+    static SUMMED_RAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Whether a run within this run of [`settled`] welded a layer shut: a
+    /// face's every kept piece, or, at a wider confusion, every piece the
+    /// confusion as given kept.
+    pub(crate) static FACE_WELDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where set, the loosest tolerance the features the run gathers state
+    /// so far: each face with its edges and vertices, and each section.
+    /// Read only by [`stated_as_last`].
+    pub(crate) static FEATURES_STATE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    /// What the features each edge and vertex the attempt [`settled`]
+    /// makes first was made from state (see [`Allowed`]): written by the
+    /// rebuild, read once the attempt is made.
+    pub(crate) static ALLOWED: std::cell::RefCell<Allowed> = std::cell::RefCell::new(Allowed::default());
+    /// The faces that attempt gathers: the result's faces that are not
+    /// images of one of them are faces of the operands it left as they
+    /// were.
+    pub(crate) static GATHERED: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether the result of the attempt [`settled`] is running is measured
+    /// for a solid enclosing no volume: set before each attempt, cleared by
+    /// a run that welds only within what features state and whose every
+    /// kept piece has its probe farther than [`SUMMED`] from every other
+    /// face of both solids, those set aside included. The result's boundary
+    /// lies on those faces, so within that distance of the probe it is the
+    /// piece's own surface alone, and a solid whose boundary passes through
+    /// the probe holds material beside it. That is not `check`'s
+    /// measure: a solid folded flat away from every probe, or whose pieces
+    /// the rebuild moved off their probes, is not refused here.
+    pub(crate) static MAY_BE_FLAT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Where [`MAY_BE_FLAT`] stays set, the faces of the operands every
+    /// piece of which that run kept has its probe clear so: a solid of the
+    /// result each face of which is an image of one of them is read as a
+    /// run whose every piece is clear, and is not measured.
+    pub(crate) static CLEAR_FACES: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The confusion distance the run of [`settled`] was given; zero
+    /// outside one.
+    static GIVEN: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
     /// The farthest apart a contact and a boundary edge it was read along
     /// stand, where that is past what either edge states: the paving takes
     /// the two for one edge and splits neither face along them, so only the
@@ -1780,6 +1833,55 @@ thread_local! {
     /// default ones too. Off but for the attempt [`settled`] makes last.
     /// Read once per assembly on the calling thread.
     pub(crate) static AS_STATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this attempt takes two features for one only within the looser
+/// of what each states: a vertex within its radius or its edge's
+/// tolerance, an edge within its standoff, two balls only where one holds
+/// the other's centre. Elsewhere, as for every attempt but the first
+/// [`settled`] makes, within the sum of what the two state: twice an
+/// edge's standoff, a vertex's radius and its edge's tolerance together,
+/// balls that overlap at all.
+pub(crate) fn stated() -> bool {
+    STATED.get()
+}
+
+/// Whether a run of [`settled`] is reading at the confusion it was given.
+pub(crate) fn at_given(tol: Tolerances) -> bool {
+    let given = GIVEN.get();
+    given > 0.0 && tol.confusion() <= given * (1.0 + 1e-9)
+}
+
+/// Whether a run of [`settled`] is reading at a wider confusion than it
+/// was given.
+pub(crate) fn wider(tol: Tolerances) -> bool {
+    let given = GIVEN.get();
+    given > 0.0 && tol.confusion() > given * (1.0 + 1e-9)
+}
+
+/// The sum of the loosest tolerance each operand's faces state, in a run
+/// of [`settled`]; the confusion distance twice over outside one.
+pub(crate) fn summed(tol: Tolerances) -> f64 {
+    let summed = SUMMED.get();
+    if summed > 0.0 {
+        summed
+    } else {
+        tol.confusion() * 2.0
+    }
+}
+
+/// How far `p` stands from `surface` at least, in closed form: from the
+/// whole surface, which a face of it only trims, so no nearer than from
+/// the face. `None` for a surface with no closed-form distance.
+pub(crate) fn clear_of(surface: &SurfaceGeometry, p: Point) -> Option<f64> {
+    Some(match surface {
+        SurfaceGeometry::Plane(s) => s.plane().distance_to(p),
+        SurfaceGeometry::Cylinder(s) => s.cylinder().distance_to(p),
+        SurfaceGeometry::Cone(s) => s.cone().distance_to(p),
+        SurfaceGeometry::Sphere(s) => s.sphere().distance_to(p),
+        SurfaceGeometry::Torus(s) => s.torus().distance_to(p),
+        _ => return None,
+    })
 }
 
 /// An operation run once, and where it refuses, again in three steps. Where
@@ -1858,17 +1960,62 @@ thread_local! {
 pub(crate) fn settled(
     model: &mut Model,
     tol: Tolerances,
+    operands: [&Shape; 2],
     attempt: impl FnMut(&mut Model, Tolerances) -> OgeomResult<Built>,
 ) -> OgeomResult<Built> {
     // An attempt that met the cancel may have fallen back on a route that
     // asks no checkpoint after it, and still built.
-    ogeom_core::progress::finished(settled_through(model, tol, attempt))
+    ogeom_core::progress::finished(settled_through(model, tol, operands, attempt))
 }
 
-/// [`settled`], before the watch is asked whether it was cancelled.
+/// [`settled`], before the watch is asked whether it was cancelled. What
+/// an attempt widens of the nodes it was given is put back before the
+/// next attempt starts, and after the last where nothing builds: an
+/// attempt not taken leaves the operands, the later attempts and the
+/// result as they would be without it.
 fn settled_through(
     model: &mut Model,
     tol: Tolerances,
+    operands: [&Shape; 2],
+    mut attempt: impl FnMut(&mut Model, Tolerances) -> OgeomResult<Built>,
+) -> OgeomResult<Built> {
+    let pending: std::cell::Cell<Option<ogeom_topo::WidenMark>> = std::cell::Cell::new(None);
+    let attempt = |model: &mut Model, tol: Tolerances| {
+        if let Some(mark) = pending.take() {
+            model.undo_widened(mark);
+        }
+        pending.set(Some(model.note_widened()));
+        attempt(model, tol)
+    };
+    // An attempt that unwinds puts back what it widened and closes the
+    // journal before the unwinding goes on.
+    let settled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        settled_runs(model, tol, operands, attempt)
+    }));
+    let settled = match settled {
+        Ok(settled) => settled,
+        Err(unwound) => {
+            if let Some(mark) = pending.take() {
+                model.undo_widened(mark);
+            }
+            std::panic::resume_unwind(unwound);
+        }
+    };
+    if let Some(mark) = pending.take() {
+        if settled.is_ok() {
+            model.keep_widened(mark);
+        } else {
+            model.undo_widened(mark);
+        }
+    }
+    settled
+}
+
+/// The runs of [`settled_through`].
+fn settled_runs(
+    model: &mut Model,
+    tol: Tolerances,
+    operands: [&Shape; 2],
     mut attempt: impl FnMut(&mut Model, Tolerances) -> OgeomResult<Built>,
 ) -> OgeomResult<Built> {
     // The attempts ask many of the same sections; a boolean nested in one
@@ -1890,6 +2037,203 @@ fn settled_through(
         }
         outermost
     }));
+    // A result holding a solid that `check` reads as enclosing no volume is
+    // a layer welded or built flat, not an answer: none is taken. The
+    // measure meshes every face, and is not made for a solid holding a face
+    // of an operand that came through whole, which nothing of the other
+    // solid reaches within what either states, or one each face of which is
+    // an image of a face `CLEAR_FACES` names, nor where `MAY_BE_FLAT` is
+    // cleared. A copy the rebuild makes of a face nothing crossed is not
+    // enough: two such faces of the two solids a hair apart enclose a layer
+    // that thin. Nor is one clear face among others: a solid holding the
+    // image of a thin slab's floor, clear so, and the faces it was rebuilt
+    // against can still read to `check` as enclosing nothing.
+    let whole: std::cell::OnceCell<ogeom_core::FastSet<_>> = std::cell::OnceCell::new();
+    let whole = |model: &Model| -> OgeomResult<&ogeom_core::FastSet<_>> {
+        if let Some(read) = whole.get() {
+            return Ok(read);
+        }
+        let mut faces = ogeom_core::FastSet::default();
+        for operand in operands {
+            faces.extend(
+                explore_unique(model, operand, ShapeType::Face)?
+                    .iter()
+                    .map(Shape::node),
+            );
+        }
+        Ok(whole.get_or_init(|| faces))
+    };
+    let mut attempt = |model: &mut Model, tol: Tolerances| {
+        // A boolean run within this attempt puts back what this one read.
+        struct Read(bool, Vec<Shape>);
+        impl Drop for Read {
+            fn drop(&mut self) {
+                MAY_BE_FLAT.set(self.0);
+                CLEAR_FACES.set(std::mem::take(&mut self.1));
+            }
+        }
+        let read = Read(MAY_BE_FLAT.replace(true), CLEAR_FACES.take());
+        let built = attempt(model, tol)?;
+        let clear_faces = CLEAR_FACES.take();
+        let may_be_flat = MAY_BE_FLAT.get();
+        drop(read);
+        if may_be_flat && {
+            let whole = whole(model)?;
+            let images: ogeom_core::FastSet<_> = clear_faces
+                .iter()
+                .flat_map(|face| built.history.trace(face))
+                .map(Shape::node)
+                .collect();
+            encloses_nothing(
+                model,
+                &built.shape,
+                |node| whole.contains(&node),
+                |node| images.contains(&node),
+                tol,
+            )?
+        } {
+            ogeom_bail!(
+                NotDone,
+                "the result holds a solid whose boundary encloses no volume: a layer \
+                 thinner than two confusion distances, or one welded flat over part \
+                 of its extent"
+            );
+        }
+        Ok(built)
+    };
+    // Whether the attempts at the confusion as given keep a piece, kept
+    // apart from those of a boolean this one runs within.
+    struct Kept(bool, bool);
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            KEPT_AS_GIVEN.set(self.1);
+            // What the enclosing run kept before this one began stays kept,
+            // and so does what this one kept.
+            let inner = crate::take_kept();
+            crate::mark_kept(self.0 || inner);
+        }
+    }
+    let _kept = Kept(crate::take_kept(), KEPT_AS_GIVEN.replace(false));
+    struct Summed(
+        f64,
+        Option<bool>,
+        bool,
+        f64,
+        crate::lost::KeptFaces,
+        Vec<Shape>,
+        Allowed,
+        Option<f64>,
+    );
+    impl Drop for Summed {
+        fn drop(&mut self) {
+            SUMMED.set(self.0);
+            SUMMED_RAN.set(self.1);
+            FACE_WELDED.set(self.2);
+            GIVEN.set(self.3);
+            crate::lost::swap_kept_faces(std::mem::take(&mut self.4));
+            GATHERED.set(std::mem::take(&mut self.5));
+            ALLOWED.set(std::mem::take(&mut self.6));
+            FEATURES_STATE.set(self.7);
+        }
+    }
+    // Each operand walked down to its faces, not below: a face reached
+    // twice states the same, so nothing is gathered or set apart. The walk
+    // passes every solid an operand holds.
+    let mut summed = 0.0;
+    let mut solids = true;
+    for operand in operands {
+        let mut loosest = tol.confusion();
+        let mut solid = false;
+        let mut stack = vec![operand.node()];
+        while let Some(at) = stack.pop() {
+            let Some(node) = model.node_by_id(at) else {
+                return Err(ogeom_core::OgeomError::Dangling(ogeom_core::Cause::Static(
+                    "shape refers to a node not in this model",
+                )));
+            };
+            solid |= node.kind() == ShapeType::Solid;
+            match node.data() {
+                ogeom_topo::NodeData::Face(data) => loosest = loosest.max(data.tolerance.get()),
+                _ if matches!(
+                    node.kind(),
+                    ShapeType::Edge | ShapeType::Vertex | ShapeType::Wire
+                ) => {}
+                _ => stack.extend(node.children().iter().map(Shape::node)),
+            }
+        }
+        summed += loosest;
+        solids &= solid;
+    }
+    let _summed = Summed(
+        SUMMED.replace(summed),
+        SUMMED_RAN.replace(None),
+        FACE_WELDED.replace(false),
+        GIVEN.replace(tol.confusion()),
+        crate::lost::swap_kept_faces(crate::lost::KeptFaces::default()),
+        GATHERED.take(),
+        ALLOWED.take(),
+        FEATURES_STATE.replace(None),
+    );
+    // First with every feature one only within what it states, then, where
+    // that refuses, the attempts below. Only solids take it: an operand
+    // holding no solid bounds no layer for it to keep, and is left to the
+    // attempts below.
+    //
+    // The attempt below is not run first with this one's decisions read
+    // beside its own: the two differ in the values they make, not only in
+    // how they compare them. Where ends meet, this one centres a junction
+    // on the curves' own ends with a reach of their spread and a
+    // confusion, where the attempt below centres it on the chart's points
+    // with a hundred; it joins two junctions only where one centre lies
+    // within the other's reach, where the attempt below joins any two whose
+    // balls overlap; it gives a tolerant edge's junction that edge's
+    // tolerance, where the attempt below gives twice it; it snaps the chart
+    // of a face a fitted section crosses by what those sections state,
+    // where the attempt below snaps it by a thousand confusions; and its
+    // rebuild welds an end to a vertex only within what the two state,
+    // where the attempt below welds within a hundred confusions. Each
+    // value is written into vertices and edges that every later decision
+    // reads, so past the first that differs the attempt below no longer
+    // holds what this one would, and cannot say what this one would
+    // decide. Where this one's result is taken, the attempt below is not
+    // run; where it is not, both are needed whichever runs first. Every
+    // place the two differ reads [`stated`], and what this one alone
+    // records (`GATHERED`, `ALLOWED`, `FEATURES_STATE`, `CLEAR_FACES`, and
+    // `MAY_BE_FLAT` cleared) is set only where that reads true, so a
+    // search for that one flag finds each difference.
+    let mut declined = false;
+    if solids {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                STATED.set(self.0);
+            }
+        }
+        let _restore = Restore(STATED.replace(true));
+        RIM_CROSSED.set(false);
+        ALONG_APART.set(0.0);
+        // The run takes two features for one only within what they state,
+        // so each edge and vertex it makes states no more than the features
+        // it was made from allow (see `made_within`). One that states more
+        // may have been welded across a layer that thick, and the result is
+        // left for the attempts below, and taken only where they all refuse
+        // (see `stated_as_last`).
+        GATHERED.take();
+        ALLOWED.take();
+        let made = attempt(model, tol);
+        let gathered = GATHERED.take();
+        let allowed = ALLOWED.take();
+        match made {
+            Ok(built) if made_within(model, &built, &gathered, &allowed, summed, tol)? => {
+                return Ok(built);
+            }
+            Ok(_) => declined = true,
+            Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+    }
     RIM_CROSSED.set(false);
     ALONG_APART.set(0.0);
     let refusal = match attempt(model, tol) {
@@ -1899,6 +2243,7 @@ fn settled_through(
         }
         Err(e) => e,
     };
+    KEPT_AS_GIVEN.set(crate::take_kept());
     let apart = ALONG_APART.get();
     if let Some(built) = resettled(model, tol, &refusal, &mut attempt)? {
         return Ok(built);
@@ -1940,7 +2285,244 @@ fn settled_through(
             Err(_) => {}
         }
     }
+    if declined && let Some(built) = stated_as_last(model, tol, summed, &mut attempt)? {
+        return Ok(built);
+    }
+    if FACE_WELDED.get() {
+        return Err(ogeom_core::OgeomError::NotDone(ogeom_core::Cause::Static(
+            LAYER_UNBUILT,
+        )));
+    }
     Err(refusal)
+}
+
+/// The attempt [`settled`] makes first, made again where it built and its
+/// result stated more than its features allow (see [`made_within`]), and
+/// where every attempt after it refused: its result, where every edge of
+/// the faces it made states no more than the loosest any feature it
+/// gathered states, or `summed`, and every vertex of them no more than
+/// twice that, and every one stating more than `summed` was made from
+/// what the rebuild noted. A loose feature on a face the run gathers
+/// allows that much to the run's every weld here, where [`made_within`]
+/// allows it only to what is made from it: so this is read only where
+/// nothing else builds.
+fn stated_as_last(
+    model: &mut Model,
+    tol: Tolerances,
+    summed: f64,
+    attempt: &mut impl FnMut(&mut Model, Tolerances) -> OgeomResult<Built>,
+) -> OgeomResult<Option<Built>> {
+    struct Restore(bool, Option<f64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STATED.set(self.0);
+            FEATURES_STATE.set(self.1);
+        }
+    }
+    let _restore = Restore(STATED.replace(true), FEATURES_STATE.replace(Some(0.0)));
+    RIM_CROSSED.set(false);
+    ALONG_APART.set(0.0);
+    GATHERED.take();
+    ALLOWED.take();
+    let made = attempt(model, tol);
+    let stated = summed.max(FEATURES_STATE.get().unwrap_or(0.0));
+    let gathered = GATHERED.take();
+    let allowed = ALLOWED.take();
+    match made {
+        Ok(built) => {
+            let history = &built.history;
+            let made = gathered
+                .iter()
+                .flat_map(|face| history.trace(face).iter().chain(history.generated(face)));
+            let [_, edges, vertices] = loosest_under(model, made)?;
+            let within = stated * (1.0 + 1e-9);
+            if edges > within || vertices > 2.0 * within {
+                return Ok(None);
+            }
+            // A node stating more than `summed` that the rebuild did not
+            // note was made of nothing loose (an edge the sew made of none
+            // it made): no loose feature allows it, here as in
+            // `made_within`. An edge widened to reach its two ends, each
+            // noted, states no more than the looser of them, and is read
+            // with them.
+            let unnoted = stop_at_loose(
+                model,
+                &built,
+                &gathered,
+                &allowed,
+                summed,
+                tol,
+                |shape, node, stated, edge| {
+                    if allowed.of(shape.node(), edge).is_some() {
+                        return Ok(false);
+                    }
+                    if node.kind() != ShapeType::Edge {
+                        return Ok(true);
+                    }
+                    let mut reach = 0.0_f64;
+                    for end in node.children() {
+                        let Some(at) = model.node(end) else {
+                            return Err(ogeom_core::OgeomError::Dangling(
+                                ogeom_core::Cause::Static(
+                                    "shape refers to a node not in this model",
+                                ),
+                            ));
+                        };
+                        if !allowed.noted(end.node()) {
+                            return Ok(true);
+                        }
+                        reach = reach.max(
+                            at.data()
+                                .tolerance()
+                                .map_or(0.0, ogeom_core::Tolerance::get),
+                        );
+                    }
+                    Ok(node.children().is_empty() || stated > reach + tol.confusion())
+                },
+            )?;
+            Ok((!unnoted).then_some(built))
+        }
+        Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
+            Err(e)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// The loosest tolerance a face, an edge and a vertex under `roots`
+/// state, each node read once: tolerances do not depend on where a
+/// shape is placed, so the walk composes no placements.
+pub(crate) fn loosest_under<'s>(
+    model: &Model,
+    roots: impl IntoIterator<Item = &'s Shape>,
+) -> OgeomResult<[f64; 3]> {
+    let mut most = [0.0_f64; 3];
+    let mut seen = ogeom_core::FastSet::default();
+    let mut stack: Vec<&Shape> = roots.into_iter().collect();
+    while let Some(shape) = stack.pop() {
+        if !seen.insert(shape.node()) {
+            continue;
+        }
+        let Some(node) = model.node(shape) else {
+            return Err(ogeom_core::OgeomError::Dangling(ogeom_core::Cause::Static(
+                "shape refers to a node not in this model",
+            )));
+        };
+        let at = match node.kind() {
+            ShapeType::Face => Some(0),
+            ShapeType::Edge => Some(1),
+            ShapeType::Vertex => Some(2),
+            _ => None,
+        };
+        if let (Some(at), Some(t)) = (at, node.data().tolerance()) {
+            most[at] = most[at].max(t.get());
+        }
+        if node.kind() != ShapeType::Vertex {
+            stack.extend(node.children());
+        }
+    }
+    Ok(most)
+}
+
+/// The refusal of a boolean that leaves a layer thicker than the sum of
+/// what the faces either side of it state, and that no run builds.
+pub(crate) const LAYER_UNBUILT: &str = "a layer thicker than the tolerances its faces state \
+     together and thinner than the boolean builds: the run that keeps it does not close, and \
+     the runs that close drop it";
+
+/// The run at the sum of the tolerances the two operands' faces state,
+/// every feature one only within what it states and no nearer than that
+/// sum: two surfaces within it are one, as a section within it is a
+/// touch. Made once per run of [`settled`], where a wider confusion left
+/// nothing of pieces the confusion as given kept. Its result, where it
+/// keeps no piece and builds; `None` where it refuses.
+fn at_summed(
+    model: &mut Model,
+    tol: Tolerances,
+    attempt: &mut impl FnMut(&mut Model, Tolerances) -> OgeomResult<Built>,
+) -> OgeomResult<Option<Built>> {
+    if SUMMED_RAN.get().is_some() {
+        return Ok(None);
+    }
+    SUMMED_RAN.set(Some(true));
+    let summed = SUMMED.get();
+    if summed <= tol.confusion() {
+        return Ok(None);
+    }
+    let Ok(at) = tol.read_at(tol.scale() * tol.confusion() / (summed * 1.01)) else {
+        return Ok(None);
+    };
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STATED.set(self.0);
+        }
+    }
+    let _restore = Restore(STATED.replace(true));
+    crate::take_kept();
+    match attempt(model, at) {
+        Ok(built) if !crate::take_kept() => {
+            SUMMED_RAN.set(Some(false));
+            Ok(Some(built))
+        }
+        Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
+            Err(e)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether a solid of `shape`, its boundary closed, encloses no volume:
+/// its faces' meshes, each as oriented, sum to within a confusion-thick
+/// layer of their area from nothing, as [`ogeom_algo::check`] reads it.
+/// A solid holding a face `whole` names, or each face of which `clear`
+/// names, is not asked. A face that does not mesh says nothing.
+fn encloses_nothing(
+    model: &Model,
+    shape: &Shape,
+    whole: impl Fn(ogeom_topo::TShapeId) -> bool,
+    clear: impl Fn(ogeom_topo::TShapeId) -> bool,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    for solid in explore_unique(model, shape, ShapeType::Solid)? {
+        let own = explore_unique(model, &solid, ShapeType::Face)?;
+        if own.iter().any(|face| whole(face.node())) || own.iter().all(|face| clear(face.node())) {
+            continue;
+        }
+        let faces =
+            ogeom_topo::explore(model, &solid, ogeom_topo::Filter::OfType(ShapeType::Face))?;
+        let mut apex: Option<Point> = None;
+        let (mut volume, mut area) = (0.0, 0.0);
+        for face in &faces {
+            let mesh = match ogeom_mesh::triangulate_face(
+                model,
+                face,
+                ogeom_mesh::Deflection::default(),
+                tol,
+            ) {
+                Ok(mesh) => mesh,
+                Err(
+                    e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_)),
+                ) => {
+                    return Err(e);
+                }
+                Err(_) => return Ok(false),
+            };
+            let Some(&first) = mesh.positions.first() else {
+                continue;
+            };
+            let apex = *apex.get_or_insert(first);
+            for triangle in &mesh.triangles {
+                let [a, b, c] = triangle.map(|i| mesh.positions[i as usize]);
+                volume += (a - apex).dot((b - apex).cross(c - apex)) / 6.0;
+                area += (b - a).cross(c - a).magnitude() / 2.0;
+            }
+        }
+        if area > 0.0 && f64::abs(volume) <= tol.confusion() * area {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The retries [`settled`] runs after the first attempt refused with
@@ -2066,12 +2648,29 @@ pub(crate) fn retried(
         }
     }
     let restore = Restore(MEMBRANE_WITHIN.replace(limit.min(MEMBRANE_WITHIN.get())));
+    // The runs above are at the confusion as given too: a piece one of
+    // them kept counts as the first attempts' do, where those refused
+    // before keeping any.
+    let given = crate::take_kept();
+    KEPT_AS_GIVEN.set(KEPT_AS_GIVEN.get() || given);
     for widen in [10.0, 100.0] {
         let Ok(wider) = tol.read_at(tol.scale() / widen) else {
             continue;
         };
         match attempt(model, wider) {
-            Ok(built) if welded_within(model, &built.shape, limit)? => return Ok(Some(built)),
+            // Nothing left, where the confusion as given kept a piece clear
+            // of the other solid, may be the wider confusion taking that
+            // piece's whole layer for one surface: the run at the sum of what
+            // the faces state decides.
+            Ok(built) if KEPT_AS_GIVEN.get() && crate::holds_nothing(model, &built.shape)? => {
+                FACE_WELDED.set(true);
+                if let Some(built) = at_summed(model, tol, attempt)? {
+                    return Ok(Some(built));
+                }
+            }
+            Ok(built) if welded_within(model, &built.shape, limit)? => {
+                return Ok(Some(built));
+            }
             Err(ogeom_core::OgeomError::Cancelled) => {
                 return Err(ogeom_core::OgeomError::Cancelled);
             }
@@ -2079,6 +2678,9 @@ pub(crate) fn retried(
         }
     }
     drop(restore);
+    // What the wider runs kept is not what the confusion as given kept.
+    crate::take_kept();
+    crate::mark_kept(given);
     {
         struct Off;
         impl Drop for Off {
@@ -2139,6 +2741,235 @@ pub(crate) fn straight_pole(
 /// the wider confusion the welding run itself states its vertices to.
 pub(crate) fn weld_limit(tol: Tolerances) -> f64 {
     (tol.confusion() * 1e2 + tol.confusion() * 10.0) * (1.0 + 1e-9)
+}
+
+/// A stretch of a curve an edge the rebuild made covers, and what the
+/// features it was made from state.
+type Stretch = ((f64, f64), f64);
+
+/// What the features each edge and vertex a rebuild made was made from
+/// state, the rebuild of the attempt [`settled`] makes first: for a vertex
+/// the loosest end of a strand it holds (an edge's tolerance, with its
+/// vertex's radius at the edge's end, a section's or a contact's, a pole's
+/// radius), for an edge the loosest of its strand's and its two ends', and
+/// for an edge or vertex of the operands the rebuild names as it stands,
+/// what it stated then. Kept by curve as well for the edges, with the
+/// stretch of the curve each covers: the sew copies an edge onto new
+/// vertices, and splits one, on its own curve and within its stretch, so
+/// an edge it made is held to what the edges whose stretches it overlaps
+/// were made from. Kept only where it allows more than the operands'
+/// faces' sum does (see [`made_within`]): a node not noted is held to that
+/// sum.
+#[derive(Default)]
+pub(crate) struct Allowed {
+    nodes: ogeom_core::FastMap<ogeom_topo::TShapeId, f64>,
+    curves: ogeom_core::FastMap<ogeom_topo::CurveId, Vec<Stretch>>,
+    /// Each junction's vertex, by the widest gap an end was welded to it
+    /// across and the tolerance the junction gave it.
+    junctions: ogeom_core::FastMap<ogeom_topo::TShapeId, (f64, f64)>,
+    /// Each vertex the rebuild widened to hold an edge it bounds, by the
+    /// widest it was widened to.
+    held: ogeom_core::FastMap<ogeom_topo::TShapeId, f64>,
+    /// Each vertex an end was welded to outside a junction, by the widest
+    /// gap it was welded across, with a confusion past it.
+    welded: ogeom_core::FastMap<ogeom_topo::TShapeId, f64>,
+}
+
+impl Allowed {
+    /// Note that `node` was made from features stating `stated`.
+    pub(crate) fn node(&mut self, node: ogeom_topo::TShapeId, stated: f64) {
+        let at = self.nodes.entry(node).or_insert(stated);
+        *at = at.max(stated);
+    }
+
+    /// Note that an edge over `range` of `curve` was made from features
+    /// stating `stated`.
+    pub(crate) fn curve(&mut self, curve: ogeom_topo::CurveId, range: (f64, f64), stated: f64) {
+        self.curves.entry(curve).or_default().push((range, stated));
+    }
+
+    /// Note that a junction's vertex `node` took an end in across
+    /// `welded`, and was given the tolerance `set`.
+    pub(crate) fn junction(&mut self, node: ogeom_topo::TShapeId, welded: f64, set: f64) {
+        let at = self.junctions.entry(node).or_insert((welded, set));
+        *at = (at.0.max(welded), at.1.max(set));
+    }
+
+    /// Note that `vertex` was widened to `to`, the tolerance of an edge it
+    /// bounds.
+    pub(crate) fn held(&mut self, vertex: ogeom_topo::TShapeId, to: f64) {
+        let at = self.held.entry(vertex).or_insert(to);
+        *at = at.max(to);
+    }
+
+    /// Note that an end was welded to `vertex`, outside a junction, across
+    /// `gap`.
+    pub(crate) fn welded(&mut self, vertex: ogeom_topo::TShapeId, gap: f64) {
+        let at = self.welded.entry(vertex).or_insert(gap);
+        *at = at.max(gap);
+    }
+
+    /// What `vertex`, stating `stated`, was welded across, where nothing
+    /// but a junction or an edge it bounds widened it past that: a
+    /// junction's vertex by the widest gap it took an end in across, where
+    /// nothing widened it past what the junction gave it, and one widened
+    /// to hold an edge, by the widest gap anything was welded to it across.
+    fn welded_across(&self, vertex: ogeom_topo::TShapeId, stated: f64) -> f64 {
+        let junction = self.junctions.get(&vertex).copied();
+        if let Some((welded, set)) = junction
+            && stated <= set
+        {
+            return welded;
+        }
+        match self.held.get(&vertex) {
+            Some(&held) if stated <= held.max(junction.map_or(0.0, |(_, set)| set)) => {
+                let welded = self.welded.get(&vertex).copied().unwrap_or(0.0);
+                welded.max(junction.map_or(0.0, |(welded, _)| welded))
+            }
+            _ => stated,
+        }
+    }
+
+    /// What the features `node`, an edge over a stretch of a curve where
+    /// it is one, was made from state, where the rebuild noted it: an edge
+    /// it did not note, by the edges it noted on that curve whose stretches
+    /// overlap this one's over more than a point.
+    fn of(
+        &self,
+        node: ogeom_topo::TShapeId,
+        edge: Option<(ogeom_topo::CurveId, (f64, f64))>,
+    ) -> Option<f64> {
+        self.nodes.get(&node).copied().or_else(|| {
+            let (curve, (from, to)) = edge?;
+            let (lo, hi) = (from.min(to), from.max(to));
+            self.curves
+                .get(&curve)?
+                .iter()
+                .filter(|((a, b), _)| a.min(*b) < hi && lo < a.max(*b))
+                .map(|&(_, stated)| stated)
+                .reduce(f64::max)
+        })
+    }
+
+    /// Whether the rebuild noted `node`.
+    fn noted(&self, node: ogeom_topo::TShapeId) -> bool {
+        self.nodes.contains_key(&node)
+    }
+}
+
+/// Each edge and vertex of the faces `built` made of `gathered` that
+/// states more than `summed` past a confusion, with what it states (a
+/// vertex widened only by a junction or to hold an edge it bounds read by
+/// what it was welded across, see [`Allowed::welded_across`]) and the curve and
+/// stretch an edge stands on, until `stop` says so: whether it did. Each
+/// node is read once, however many of the shapes walked hold it.
+fn stop_at_loose(
+    model: &Model,
+    built: &Built,
+    gathered: &[Shape],
+    allowed: &Allowed,
+    summed: f64,
+    tol: Tolerances,
+    mut stop: impl FnMut(
+        &Shape,
+        &ogeom_topo::TShape,
+        f64,
+        Option<(ogeom_topo::CurveId, (f64, f64))>,
+    ) -> OgeomResult<bool>,
+) -> OgeomResult<bool> {
+    let history = &built.history;
+    let mut stack: Vec<&Shape> = gathered
+        .iter()
+        .flat_map(|face| history.trace(face).iter().chain(history.generated(face)))
+        .collect();
+    let mut read: ogeom_core::FastSet<ogeom_topo::TShapeId> = ogeom_core::FastSet::default();
+    while let Some(shape) = stack.pop() {
+        if !read.insert(shape.node()) {
+            continue;
+        }
+        let Some(node) = model.node(shape) else {
+            return Err(ogeom_core::OgeomError::Dangling(ogeom_core::Cause::Static(
+                "shape refers to a node not in this model",
+            )));
+        };
+        let kind = node.kind();
+        if kind != ShapeType::Vertex {
+            stack.extend(node.children());
+        }
+        if !matches!(kind, ShapeType::Edge | ShapeType::Vertex) {
+            continue;
+        }
+        let Some(stated) = node.data().tolerance().map(ogeom_core::Tolerance::get) else {
+            continue;
+        };
+        let stated = if kind == ShapeType::Vertex {
+            allowed.welded_across(shape.node(), stated)
+        } else {
+            stated
+        };
+        if stated <= summed + tol.confusion() {
+            continue;
+        }
+        let edge = node.data().as_edge().and_then(|data| match data.curve3d() {
+            Some(ogeom_topo::EdgeRepr::Curve3d { curve, range, .. }) => Some((*curve, *range)),
+            _ => None,
+        });
+        if stop(shape, node, stated, edge)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether every edge and vertex of the faces `built` made of `gathered`
+/// states no more than the operands' faces' sum `summed`, or twice what
+/// the features it was made from state (see [`Allowed`]), past a
+/// confusion.
+///
+/// A feature lies within what it states of the shape it stands for. A
+/// vertex is made from strand ends that describe one corner, each within
+/// what its strand states there of the corner, so two of them stand no
+/// farther apart than twice the loosest; the rebuild records the distance
+/// it welds an end across on the vertex, with a confusion past it, and
+/// widens it to the edges it ends, as `check` asks of every vertex. Those
+/// edges are read against their own notes, and the vertex, where nothing
+/// else widened it past them, by the widest gap an end was welded to it
+/// across: an end welded within the tolerance an edge gave it is still
+/// read. A junction's vertex states the junction's reach as well, how far
+/// the rebuild looks for the ends of one corner, which no end was welded
+/// across: it is read by the widest gap an end was taken in across, where
+/// nothing widened it past what the junction gave it. An edge is made from
+/// one strand and widened to what that strand states, or to reach the
+/// vertices it ends on, within twice what they state. So a node stating
+/// more was welded past what the features it was made from state: across
+/// a layer of the operands that thin, or along a chain of ends each within
+/// what the one before states, as at a corner two surfaces graze, where
+/// the ends spread along the tangent. The check does not tell the two
+/// apart, and the result is not one this attempt answers for (see
+/// [`stated_as_last`]). A node the rebuild did not note (an edge the sew
+/// made of none it made) is held to `summed`. A loose feature elsewhere
+/// raises no node's bound: each is read against its own.
+fn made_within(
+    model: &Model,
+    built: &Built,
+    gathered: &[Shape],
+    allowed: &Allowed,
+    summed: f64,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let past = stop_at_loose(
+        model,
+        built,
+        gathered,
+        allowed,
+        summed,
+        tol,
+        |shape, _, stated, edge| {
+            let allows = allowed.of(shape.node(), edge).unwrap_or(0.0);
+            Ok(stated > summed.max(2.0 * allows) + tol.confusion())
+        },
+    )?;
+    Ok(!past)
 }
 
 /// Whether every edge and vertex of `shape` states a tolerance within

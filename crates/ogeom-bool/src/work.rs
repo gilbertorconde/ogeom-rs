@@ -37,6 +37,13 @@ pub struct Work {
     /// Booleans run again with a drill's crossing snapped onto the corner
     /// it was kept apart from, the rebuild having folded the two anyway.
     pub apart_reruns: usize,
+    /// Strand uses the kept pieces' neighbours were looked up among: for
+    /// each strand of a piece read for the sliver exception, every kept
+    /// piece along that strand.
+    pub strand_pairs: usize,
+    /// Boundaries of one operand prepared to read the other's vertices
+    /// against, in asking whether either solid lies within the other.
+    pub nesting_boundaries: usize,
 }
 
 thread_local! {
@@ -52,6 +59,8 @@ thread_local! {
             stated_retries: 0,
             widest_section: 0.0,
             apart_reruns: 0,
+            strand_pairs: 0,
+            nesting_boundaries: 0,
         })
     };
     static UNSEATED: Cell<bool> = const { Cell::new(false) };

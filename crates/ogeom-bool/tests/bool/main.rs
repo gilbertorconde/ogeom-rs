@@ -32,4 +32,5 @@ mod slit_beside_a_pole;
 mod spline_extrusion;
 mod stated_vertex;
 mod stub_edges;
+mod thin_layers;
 mod volume_difference;

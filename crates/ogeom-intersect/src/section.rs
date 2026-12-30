@@ -244,7 +244,18 @@ fn sectioned(
             SurfaceIntersection::Along(sections)
         });
     }
-    match surface_surface(a, b, tol) {
+    // Two planes over the windows their faces stand in are parallel or
+    // not across those windows, not across a stored domain that for an
+    // unbounded carrier runs a billion units: a face a few microns wide
+    // carries a normal rounded to the machine epsilon over its width,
+    // which across a billion units is a crossing.
+    let met = match (a, b, windows) {
+        (SurfaceGeometry::Plane(p), SurfaceGeometry::Plane(q), (Some(wp), Some(wq))) => {
+            Ok(crate::surface::plane_plane_over(p, q, (wp, wq), tol))
+        }
+        _ => surface_surface(a, b, tol),
+    };
+    match met {
         Ok(Meeting::Apart) => Ok(SurfaceIntersection::Apart),
         Ok(Meeting::Same) => Ok(SurfaceIntersection::Same),
         Ok(Meeting::Touching(points)) => Ok(SurfaceIntersection::Touching(points)),
