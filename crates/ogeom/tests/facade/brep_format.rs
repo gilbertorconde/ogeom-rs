@@ -66,18 +66,469 @@ fn a_drilled_block_survives_the_round_trip() {
         "and it is the same solid: {now} against {was}"
     );
 
-    // And the text is a fixed point from there: write, read, write again,
-    // and the bytes are identical, so the format carries everything the
-    // reader put back and the reader takes everything the format carries.
-    //
-    // The comparison starts at the *second* text rather than the first,
-    // because one flag legitimately changes on the way in: the boolean's
-    // own edges never had their same-parameter claim re-established, and
-    // the reader measures the representations and establishes it.
+    // And the text is a fixed point: write, read, write again, and the bytes
+    // are identical, so the format carries everything the reader put back and
+    // the reader takes everything the format carries.
     let again = ogeom::io::brep::write(&back, &shape, T).unwrap();
-    let (twice, shape) = ogeom::io::brep::read(&again, T).unwrap();
-    let third = ogeom::io::brep::write(&twice, &shape, T).unwrap();
-    assert_eq!(third, again, "the text is a fixed point");
+    assert_eq!(again, text, "the text is a fixed point");
+}
+
+/// The edge records of a file: whether each states that its curves agree at
+/// each parameter and that they share their range, and the signs its
+/// vertices are listed with.
+fn edge_records(text: &str) -> Vec<(String, String)> {
+    let mut lines = text.lines().skip_while(|line| !line.starts_with("TShapes"));
+    let mut found = Vec::new();
+    while let Some(line) = lines.next() {
+        if line.trim() != "Ed" {
+            continue;
+        }
+        let head = lines.next().unwrap();
+        let flags: Vec<&str> = head.split_whitespace().skip(1).take(2).collect();
+        let ends = lines.find(|line| line.trim_end().ends_with('*')).unwrap();
+        let signs = ends
+            .split_whitespace()
+            .filter_map(|word| word.chars().next())
+            .filter(|sign| "+-ie".contains(*sign))
+            .collect();
+        found.push((flags.join(" "), signs));
+    }
+    found
+}
+
+/// Every edge record states its start forward and its end reversed, and that
+/// its curves agree, on shapes from each kind of builder: a primitive, a
+/// boolean, a blend, and a ball, whose poles are edges with no length.
+#[test]
+fn an_edge_is_written_from_its_start_to_its_end() {
+    let mut model = Model::new();
+    let block = ogeom::algo::make_box(&mut model, Frame::WORLD, (40.0, 30.0, 12.0), T)
+        .unwrap()
+        .shape;
+    let bore = ogeom::algo::make_cylinder(
+        &mut model,
+        Frame::new(Point::new(30.0, 15.0, -1.0), Direction::Z, Direction::X, T).unwrap(),
+        4.0,
+        14.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let drilled = ogeom::boolean::cut(&mut model, &block, &bore, T)
+        .unwrap()
+        .shape;
+    let edge = explore_unique(&model, &drilled, ShapeType::Edge).unwrap()[0].clone();
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round([edge], 2.0)
+        .build(&mut model, &drilled, T)
+        .unwrap()
+        .shape;
+    let ball = ogeom::algo::make_sphere(&mut model, Frame::WORLD, 5.0, T)
+        .unwrap()
+        .shape;
+
+    for (name, shape) in [
+        ("a block", &block),
+        ("a drilled block", &drilled),
+        ("a rounded block", &rounded),
+        ("a ball", &ball),
+    ] {
+        let text = ogeom::io::brep::write(&model, shape, T).unwrap();
+        let records = edge_records(&text);
+        assert_eq!(
+            records.len(),
+            explore_unique(&model, shape, ShapeType::Edge)
+                .unwrap()
+                .iter()
+                .map(Shape::node)
+                .collect::<ogeom::core::FastSet<_>>()
+                .len(),
+            "{name}: one record per edge"
+        );
+        for (flags, signs) in &records {
+            assert_eq!(signs, "+-", "{name}: an edge's start, then its end");
+            assert_eq!(
+                flags, "1 1",
+                "{name}: its curves agree, and the file says so"
+            );
+        }
+    }
+}
+
+/// How far apart the curves of any edge under `shape` run, each read at one
+/// parameter over the range of the curve in space, as the format has them
+/// read, and how many charts were read so. A chart over a range of its own
+/// fails outright.
+fn apart_at_one_parameter(model: &Model, shape: &Shape, tol: Tolerances) -> (f64, usize) {
+    use ogeom::geom::{Curve2d as _, Curve3d as _, Surface as _};
+    use ogeom::topo::EdgeRepr;
+    let (mut worst, mut charts) = (0.0_f64, 0);
+    for edge in explore_unique(model, shape, ShapeType::Edge).unwrap() {
+        let data = model.node(&edge).unwrap().data().as_edge().unwrap().clone();
+        let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+            continue;
+        };
+        let space = model.geometry().curve(*curve).unwrap();
+        for representation in &data.representations {
+            let (sides, own, surface) = match representation {
+                EdgeRepr::PCurve {
+                    curve,
+                    range,
+                    surface,
+                    ..
+                } => (vec![*curve], *range, *surface),
+                EdgeRepr::Seam {
+                    forward,
+                    reversed,
+                    range,
+                    surface,
+                    ..
+                } => (vec![*forward, *reversed], *range, *surface),
+                _ => continue,
+            };
+            assert!(
+                tol.same_parameter(own.0, range.0) && tol.same_parameter(own.1, range.1),
+                "a chart over {own:?} on a curve over {range:?}"
+            );
+            let on = model.geometry().surface(surface).unwrap();
+            for side in sides {
+                charts += 1;
+                let chart = model.geometry().pcurve(side).unwrap();
+                for k in 0..=10 {
+                    let t = (range.1 - range.0).mul_add(f64::from(k) / 10.0, range.0);
+                    let uv = chart.point_at(t, tol).unwrap();
+                    let lifted = on.point_at(uv.x, uv.y, tol).unwrap();
+                    worst = worst.max(lifted.distance(space.point_at(t, tol).unwrap()));
+                }
+            }
+        }
+    }
+    (worst, charts)
+}
+
+/// A sphere's seam is charted a quarter turn on from its curve, and a
+/// cone's by its height, not its slant. The file states both over their
+/// curve's own range, so each edge read back holds together at one
+/// parameter, and the solid read back has the closed form's volume.
+#[test]
+fn charts_are_written_over_the_range_of_their_edge_s_curve() {
+    use core::f64::consts::PI;
+    let mut model = Model::new();
+    let ball = ogeom::algo::make_sphere(&mut model, Frame::WORLD, 5.0, T)
+        .unwrap()
+        .shape;
+    let cone = ogeom::algo::make_cone(&mut model, Frame::WORLD, 5.0, 0.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let frustum = ogeom::algo::make_cone(&mut model, Frame::WORLD, 5.0, 2.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let block = ogeom::algo::make_box(&mut model, Frame::WORLD, (10.0, 10.0, 10.0), T)
+        .unwrap()
+        .shape;
+    // The block's corner is the ball's centre: it takes an eighth away.
+    let bitten = ogeom::boolean::cut(&mut model, &ball, &block, T)
+        .unwrap()
+        .shape;
+    let sphere = 4.0 / 3.0 * PI * 125.0;
+
+    for (name, shape, exact) in [
+        ("a ball", &ball, sphere),
+        ("a cone", &cone, PI * 6.0 / 3.0 * 25.0),
+        ("a frustum", &frustum, PI * 6.0 / 3.0 * (25.0 + 10.0 + 4.0)),
+        ("a ball less an eighth", &bitten, sphere * 7.0 / 8.0),
+    ] {
+        let text = ogeom::io::brep::write(&model, shape, T).unwrap();
+        for (flags, signs) in edge_records(&text) {
+            assert_eq!((flags.as_str(), signs.as_str()), ("1 1", "+-"), "{name}");
+        }
+        let (back, read) = ogeom::io::brep::read(&text, T).unwrap();
+        let (apart, charts) = apart_at_one_parameter(&back, &read, T);
+        assert!(charts > 0, "{name}: it has charts to hold together");
+        // Every shape here is analytic, so its curves meet and its volume is
+        // the formula's to rounding: a hundred times and more what either
+        // measures, and far below the confusion.
+        assert!(apart < 1e-12, "{name}: its curves are {apart} apart");
+        let now = volume(&back, &read);
+        assert!(
+            (now - exact).abs() < exact * 1e-12,
+            "{name}: {now} for {exact}"
+        );
+        let again = ogeom::io::brep::write(&back, &read, T).unwrap();
+        let (twice, reread) = ogeom::io::brep::read(&again, T).unwrap();
+        assert_eq!(
+            ogeom::io::brep::write(&twice, &reread, T).unwrap(),
+            again,
+            "{name}: the text is a fixed point"
+        );
+    }
+}
+
+/// A cone in metres that narrows by three microns over six millimetres:
+/// its slant is longer than its height by three quarters of a nanometre,
+/// past the metre's confusion though within a parameter's. The chart is
+/// written over the slant all the same, and the seam holds together to
+/// the confusion of the unit.
+#[test]
+fn a_chart_s_range_is_told_from_its_curve_s_in_the_model_s_unit() {
+    let metres = Tolerances::metres();
+    let mut model = Model::with_tolerances(metres);
+    let cone = ogeom::algo::make_cone(&mut model, Frame::WORLD, 5e-3, 4.997e-3, 6e-3, metres)
+        .unwrap()
+        .shape;
+    let text = ogeom::io::brep::write(&model, &cone, metres).unwrap();
+    let (back, read) = ogeom::io::brep::read(&text, metres).unwrap();
+    let (apart, charts) = apart_at_one_parameter(&back, &read, metres);
+    assert!(charts > 0, "the cone has charts to hold together");
+    assert!(apart < metres.confusion(), "its curves are {apart} apart");
+}
+
+/// An ellipse's parameter does not move within its record, so a chart
+/// drawn half a turn on from its edge's curve keeps its own range. The
+/// edge then says that its ranges are not shared and that its curves do
+/// not agree at one parameter, rather than claim what the file does not
+/// hold, and the face reads back as it was written.
+#[test]
+fn a_chart_no_record_states_over_its_curve_s_range_says_so() {
+    use core::f64::consts::{PI, TAU};
+    use ogeom::geom::{Ellipse2d, EllipseCurve, Line2d, LineCurve, PlaneSurface};
+    use ogeom::math::{Axis, Direction2, Ellipse, Ellipse2, Frame2, Plane, Point2};
+    use ogeom::topo::{EdgeData, EdgeRepr, FaceData, Location};
+    let mut model = Model::new();
+    let curve = EllipseCurve::new(Ellipse::new(Frame::WORLD, 10.0, 5.0, T).unwrap());
+    let half_on = Frame2::from_axes(
+        Point2::new(0.0, 0.0),
+        Direction2::new(ogeom::math::Vector2::new(-1.0, 0.0), T).unwrap(),
+        Direction2::new(ogeom::math::Vector2::new(0.0, -1.0), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let chart = Ellipse2d::new(Ellipse2::new(half_on, 10.0, 5.0, T).unwrap());
+    let geometry = model.geometry_mut();
+    let curve = geometry.add_curve(curve.into());
+    let chart = geometry.add_pcurve(chart.into());
+    let diameter = geometry
+        .add_curve(LineCurve::new(Axis::new(Point::new(-10.0, 0.0, 0.0), Direction::X)).into());
+    let diameter_chart = geometry.add_pcurve(
+        Line2d::segment(Point2::new(-10.0, 0.0), Point2::new(10.0, 0.0), T)
+            .unwrap()
+            .into(),
+    );
+    let surface = geometry.add_surface(PlaneSurface::new(Plane::XY).into());
+    let mut data = EdgeData::new_in(T);
+    data.add(EdgeRepr::Curve3d {
+        curve,
+        range: (0.0, PI),
+        location: Location::identity(),
+    });
+    data.add(EdgeRepr::PCurve {
+        curve: chart,
+        range: (PI, TAU),
+        surface,
+        location: Location::identity(),
+    });
+    let start = model.add_point(Point::new(10.0, 0.0, 0.0));
+    let end = model.add_point(Point::new(-10.0, 0.0, 0.0));
+    let arc = model.add_edge(data, &[start.clone(), end.clone()]).unwrap();
+    // The diameter closes the half ellipse, its chart over its own range.
+    let mut data = EdgeData::new_in(T);
+    data.add(EdgeRepr::Curve3d {
+        curve: diameter,
+        range: (0.0, 20.0),
+        location: Location::identity(),
+    });
+    data.add(EdgeRepr::PCurve {
+        curve: diameter_chart,
+        range: (0.0, 20.0),
+        surface,
+        location: Location::identity(),
+    });
+    let diameter = model.add_edge(data, &[end, start]).unwrap();
+    let wire = model.add_wire(&[arc, diameter]).unwrap();
+    let face = model
+        .add_face(FaceData::new_in(surface, Location::identity(), T), &[wire])
+        .unwrap();
+
+    let text = ogeom::io::brep::write(&model, &face, T).unwrap();
+    let flags: Vec<_> = edge_records(&text).into_iter().map(|(f, _)| f).collect();
+    assert_eq!(flags, ["0 0", "1 1"], "the arc, then the diameter");
+    let (back, read) = ogeom::io::brep::read(&text, T).unwrap();
+    assert_eq!(ogeom::io::brep::write(&back, &read, T).unwrap(), text);
+}
+
+/// An edge on the plane `z = 0` with `curve` over `range` in space and
+/// `chart` over `chart_range`, bounded by `ends`.
+fn edge_on_the_plane(
+    model: &mut Model,
+    curve: ogeom::geom::Curve,
+    range: (f64, f64),
+    chart: ogeom::geom::PlanarCurve,
+    chart_range: (f64, f64),
+    ends: &[Shape],
+) -> Shape {
+    use ogeom::geom::PlaneSurface;
+    use ogeom::math::Plane;
+    use ogeom::topo::{EdgeData, EdgeRepr, Location};
+    let geometry = model.geometry_mut();
+    let curve = geometry.add_curve(curve);
+    let chart = geometry.add_pcurve(chart);
+    let surface = geometry.add_surface(PlaneSurface::new(Plane::XY).into());
+    let mut data = EdgeData::new_in(T);
+    data.add(EdgeRepr::Curve3d {
+        curve,
+        range,
+        location: Location::identity(),
+    });
+    data.add(EdgeRepr::PCurve {
+        curve: chart,
+        range: chart_range,
+        surface,
+        location: Location::identity(),
+    });
+    model.add_edge(data, ends).unwrap()
+}
+
+/// A degree-one spline passes through each control point at its knot. One
+/// with a knot at every half from nought to eight, its points on the line
+/// but `(0.5, 0.3)`, meets the line `y = 0` at every whole number and is
+/// 0.3 off it at a half: the file must leave that edge for the reader to
+/// measure. A cubic whose points stand at its knots' averages along the
+/// line is the line at every parameter, and the file says so.
+#[test]
+fn an_edge_s_curves_are_said_to_agree_only_where_shown_to() {
+    use ogeom::geom::{BSpline2d, LineCurve};
+    use ogeom::math::{Axis, KnotVector, Point2};
+    let mut model = Model::new();
+    let line = || LineCurve::new(Axis::new(Point::ORIGIN, Direction::X)).into();
+    let mut knots = vec![0.0, 0.0];
+    knots.extend((1..16).map(|k| f64::from(k) * 0.5));
+    knots.extend([8.0, 8.0]);
+    let mut points: Vec<Point2> = (0..=16)
+        .map(|k| Point2::new(f64::from(k) * 0.5, 0.0))
+        .collect();
+    points[1] = Point2::new(0.5, 0.3);
+    let off = BSpline2d::new(KnotVector::new(knots, 1).unwrap(), points, T).unwrap();
+    let start = model.add_point(Point::ORIGIN);
+    let end = model.add_point(Point::new(8.0, 0.0, 0.0));
+    let ends = [start, end];
+    let off = edge_on_the_plane(
+        &mut model,
+        line(),
+        (0.0, 8.0),
+        off.into(),
+        (0.0, 8.0),
+        &ends,
+    );
+
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 2.0, 5.0, 8.0, 8.0, 8.0, 8.0];
+    let averages: Vec<Point2> = (0..6)
+        .map(|i| Point2::new(knots[i + 1..=i + 3].iter().sum::<f64>() / 3.0, 0.0))
+        .collect();
+    let cubic = BSpline2d::new(KnotVector::new(knots, 3).unwrap(), averages, T).unwrap();
+    let on = edge_on_the_plane(
+        &mut model,
+        line(),
+        (0.0, 8.0),
+        cubic.into(),
+        (0.0, 8.0),
+        &ends,
+    );
+
+    for (edge, flags) in [(off, "0 1"), (on, "1 1")] {
+        let text = ogeom::io::brep::write(&model, &edge, T).unwrap();
+        let records = edge_records(&text);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, flags);
+    }
+}
+
+/// A chart over `[0, 1]` with knots `0.3` and `0.3 + 1e-12`, on a line over
+/// `[1e6, 1e6 + 10]`: stretched onto the line's range the two knots land on
+/// one float, and no spline has them so. The chart is written over its own
+/// range, the edge saying that its ranges are not shared, as for a chart no
+/// record states.
+#[test]
+fn a_chart_whose_stretch_does_not_build_keeps_its_own_range() {
+    use ogeom::geom::{BSpline2d, LineCurve};
+    use ogeom::math::{Axis, KnotVector, Point2};
+    let mut model = Model::new();
+    let line = LineCurve::new(Axis::new(Point::new(-1e6, 0.0, 0.0), Direction::X));
+    let knots = KnotVector::new(vec![0.0, 0.0, 0.3, 0.3 + 1e-12, 1.0, 1.0], 1).unwrap();
+    let chart = BSpline2d::new(
+        knots,
+        vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(3.0, 0.0),
+            Point2::new(3.0 + 1e-11, 0.0),
+            Point2::new(10.0, 0.0),
+        ],
+        T,
+    )
+    .unwrap();
+    let ends = [
+        model.add_point(Point::ORIGIN),
+        model.add_point(Point::new(10.0, 0.0, 0.0)),
+    ];
+    let edge = edge_on_the_plane(
+        &mut model,
+        line.into(),
+        (1e6, 1e6 + 10.0),
+        chart.into(),
+        (0.0, 1.0),
+        &ends,
+    );
+    let text = ogeom::io::brep::write(&model, &edge, T).unwrap();
+    assert_eq!(edge_records(&text)[0].0, "0 0");
+    let chart_line = text
+        .lines()
+        .find(|line| line.starts_with("2 "))
+        .expect("the chart's line in the edge record");
+    let range: Vec<f64> = chart_line
+        .split_whitespace()
+        .skip(4)
+        .map(|word| word.parse().unwrap())
+        .collect();
+    assert_eq!(range, [0.0, 1.0], "the chart's own range");
+}
+
+/// Of an edge's two vertices both held forward or reversed, the start is
+/// written forward and the end reversed. A vertex held internal keeps its
+/// sense, and so does the vertex beside it, and a lone vertex, which no
+/// order places: here the end of the edge, held reversed.
+#[test]
+fn a_vertex_the_order_does_not_place_keeps_its_sense() {
+    use ogeom::geom::{Line2d, LineCurve};
+    use ogeom::math::{Axis, Point2};
+    use ogeom::topo::Orientation;
+    let mut model = Model::new();
+    let line = || LineCurve::new(Axis::new(Point::ORIGIN, Direction::X)).into();
+    let chart = || {
+        Line2d::segment(Point2::new(0.0, 0.0), Point2::new(10.0, 0.0), T)
+            .unwrap()
+            .into()
+    };
+    let start = model.add_point(Point::ORIGIN);
+    let end = model.add_point(Point::new(10.0, 0.0, 0.0));
+    let lone = edge_on_the_plane(
+        &mut model,
+        line(),
+        (0.0, 10.0),
+        chart(),
+        (0.0, 10.0),
+        &[end.oriented(Orientation::Reversed)],
+    );
+    let internal = edge_on_the_plane(
+        &mut model,
+        line(),
+        (0.0, 10.0),
+        chart(),
+        (0.0, 10.0),
+        &[start.oriented(Orientation::Internal), end],
+    );
+    for (edge, signs) in [(lone, "-"), (internal, "i+")] {
+        let text = ogeom::io::brep::write(&model, &edge, T).unwrap();
+        assert_eq!(edge_records(&text)[0].1, signs);
+    }
 }
 
 #[test]
