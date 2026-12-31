@@ -150,7 +150,9 @@ fn classify_point(
 
     let (u, v) = projection.parameters;
     let mut deflection = requested.unwrap_or_else(|| Deflection::for_tolerances(tol));
+    let mut asked_edges = false;
     loop {
+        ogeom_core::progress::checkpoint()?;
         let rings = if requested.is_some() {
             // A plane with many holes need only draw the nearby ones.
             Rings::of_kept(model, face, surface, deflection, tol)?
@@ -178,11 +180,126 @@ fn classify_point(
         if requested.is_some() || deflection.chord <= tol.intersection() {
             return Ok(Containment::On);
         }
+        // Finer chords never settle a point on the trim itself: it stays in
+        // the band down to the last chord, however many points that draws.
+        if !asked_edges && on_an_edge(model, face, data.surface, surface, local, reach, tol)? {
+            return Ok(Containment::On);
+        }
+        asked_edges = true;
         // Sixteen times less sag takes about four times as many chords
         // on an arc. Keep a hard ceiling and refuse an unmet deflection.
         deflection.chord = (deflection.chord / 16.0).max(tol.intersection());
         deflection.max_segments = (4 * deflection.max_segments).min(1 << 20);
     }
+}
+
+/// Whether `local`, a point in the frame of `surface`, lies within `reach`
+/// of an edge of `face`, each read where its pcurve lifts onto the surface.
+///
+/// The curves themselves are asked, not chords drawn along them. `false`
+/// settles nothing: a foot between two dips of the distance closer together
+/// than the samples is missed.
+fn on_an_edge(
+    model: &Model,
+    face: &Shape,
+    id: ogeom_topo::SurfaceId,
+    surface: &ogeom_geom::SurfaceGeometry,
+    local: Point,
+    reach: f64,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    use ogeom_topo::EdgeRepr;
+    for edge in ogeom_topo::explore_unique(model, face, ShapeType::Edge)? {
+        // One edge can bound a surface at more than one placement: only the
+        // pcurve this occurrence is drawn from is this face's trim.
+        let Some(repr) = model
+            .node(&edge)
+            .and_then(|n| n.data().as_edge())
+            .and_then(|data| data.pcurve_for(id, edge.location()))
+        else {
+            continue;
+        };
+        let (sides, range) = match repr {
+            EdgeRepr::PCurve { curve, range, .. } => ([Some(*curve), None], *range),
+            EdgeRepr::Seam {
+                forward,
+                reversed,
+                range,
+                ..
+            } => ([Some(*forward), Some(*reversed)], *range),
+            _ => continue,
+        };
+        for pcurve in sides.into_iter().flatten() {
+            if let Some(pcurve) = model.geometry().pcurve(pcurve)
+                && lifted_curve_reaches(pcurve, range, surface, local, reach, tol)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `pcurve` over `range`, lifted onto `surface`, passes within
+/// `reach` of `p`: read at its ends and samples, and at each foot of `p`
+/// between two of them, where the way to `p` is square to the curve.
+fn lifted_curve_reaches(
+    pcurve: &ogeom_geom::PlanarCurve,
+    range: (f64, f64),
+    surface: &ogeom_geom::SurfaceGeometry,
+    p: Point,
+    reach: f64,
+    tol: Tolerances,
+) -> bool {
+    use ogeom_geom::{Curve2d as _, Surface as _};
+    const SAMPLES: u32 = 64;
+    let off = |t: f64| -> Option<Vector> {
+        let q = pcurve.point_at(t, tol).ok()?;
+        Some(surface.point_at(q.x, q.y, tol).ok()? - p)
+    };
+    let reaches = |t: f64| off(t).is_some_and(|d| d.magnitude() <= reach);
+    // Half the slope of the squared distance, NaN where the curve cannot be
+    // read. Its zero places a foot to rounding, where the least distance
+    // itself would only place it to the square root of that.
+    let slope = |t: f64| -> f64 {
+        let read = || {
+            let (q, along) = (pcurve.point_at(t, tol).ok()?, pcurve.d1_at(t, tol).ok()?);
+            let (du, dv) = surface.d1_at(q.x, q.y, tol).ok()?;
+            Some(off(t)?.dot(du * along.x + dv * along.y))
+        };
+        read().unwrap_or(f64::NAN)
+    };
+    let criteria = ogeom_math::solve::Criteria {
+        residual: 0.0,
+        step: f64::EPSILON * range.0.abs().max(range.1.abs()),
+        max_iterations: 100,
+    };
+    let at = |i: u32| {
+        if i == SAMPLES {
+            range.1
+        } else {
+            (range.1 - range.0).mul_add(f64::from(i) / f64::from(SAMPLES), range.0)
+        }
+    };
+    let mut before = (at(0), slope(at(0)));
+    if reaches(before.0) {
+        return true;
+    }
+    for i in 1..=SAMPLES {
+        let here = (at(i), slope(at(i)));
+        if reaches(here.0) {
+            return true;
+        }
+        if before.1 < 0.0
+            && here.1 > 0.0
+            && ogeom_math::solve::brent(slope, before.0, here.0, criteria)
+                .is_ok_and(|foot| reaches(foot.value))
+        {
+            return true;
+        }
+        before = here;
+    }
+    false
 }
 
 /// A face's trim drawn once, for asking where many chart points of it fall,

@@ -199,7 +199,7 @@ fn chart_tangency_retains_both_lobes_and_all_boundary_sides() {
             .collect();
             let original = ring.clone();
             let mut anchors = vec![None; ring.len()];
-            snap_chart_junctions(&mut ring, &mut anchors, &plane, tol);
+            snap_chart_junctions(&mut ring, &mut anchors, &plane, tol).unwrap();
             assert_eq!(
                 ring[1], original[3],
                 "the target side shares the touching vertex"
@@ -276,7 +276,7 @@ fn chart_tangency_retains_both_lobes_and_all_boundary_sides() {
         Point2::new(1.0, 0.0),
     ];
     let before = separate.clone();
-    snap_chart_junctions(&mut separate, &mut vec![None; before.len()], &plane, tol);
+    snap_chart_junctions(&mut separate, &mut vec![None; before.len()], &plane, tol).unwrap();
     assert_eq!(separate, before, "a resolvable gap must stay separate");
 }
 #[test]

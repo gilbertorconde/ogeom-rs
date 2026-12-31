@@ -468,6 +468,7 @@ fn certify_spans(
     }
     let mut i = 0;
     while i + 1 < line.parameters.len() {
+        ogeom_core::progress::checkpoint()?;
         let (t0, t1) = (line.parameters[i], line.parameters[i + 1]);
         if space_within(curve, (t0, t1), deflection.chord, tol) != Verdict::Beyond {
             i += 1;
@@ -564,6 +565,7 @@ fn bisect_by_rounds(
         let mut splits: Vec<(usize, f64, Point)> = Vec::new();
         let mut stops = Stops::default();
         for i in 0..parameters.len().saturating_sub(1) {
+            ogeom_core::progress::checkpoint()?;
             let (t0, t1) = (parameters[i], parameters[i + 1]);
             if let Some((mid, on_curve)) = needs_split(
                 curve,
@@ -655,6 +657,7 @@ fn bisect_leftmost(
         .collect();
     let mut splitting = true;
     while let Some((t1, p1)) = pending.pop() {
+        ogeom_core::progress::checkpoint()?;
         let t0 = *parameters.last().unwrap_or(&t1);
         let p0 = points.last().copied().unwrap_or(p1);
         if splitting
