@@ -16,6 +16,7 @@ mod nearest_local;
 mod periodic_projection;
 mod placed_profiles;
 mod placed_sewing;
+mod points_on_trims;
 mod scaled_trims;
 mod seamless_bands;
 mod tapered_prism_history;
