@@ -15,9 +15,10 @@ use ogeom_topo::{Model, Orientation, Shape, ShapeType, explore_unique};
 
 use super::{Id, id};
 
-/// A face of the solid: its surface where it stands, its loops in the order
-/// the face stores them, each a cycle of edges with the way it walks each,
-/// and whether it stands reversed on its surface in the solid.
+/// A face of the solid: its surface where it stands, its loops, the outer
+/// boundary before the holes, each a cycle of edges head to tail as the
+/// surface's own sense walks it, with the way the solid walks each, and
+/// whether it stands reversed on its surface in the solid.
 #[derive(Debug, Clone)]
 pub(crate) struct CurvedFace {
     pub shape: Shape,
@@ -142,18 +143,25 @@ pub(crate) fn read_shells(
         let Some(surface) = model.geometry().surface(data.surface).cloned() else {
             return Ok(None);
         };
+        let reversed = shape.orientation() == Orientation::Reversed;
         let mut loops = Vec::new();
-        for wire in model.children_of(&shape)? {
+        // What is built back from these loops takes the first for the outer
+        // boundary.
+        for wire in
+            crate::support::wires_outer_first(model, &shape.oriented(Orientation::Forward), tol)?
+        {
+            // A wire the face stores turned over is walked from its last
+            // edge back, so each edge starts where the one before it ends.
             let walk: Vec<(Id, bool)> = model
-                .children_of(&wire)?
+                .ordered_children_of(&wire)?
                 .iter()
                 .filter(|e| !poles.contains(&id(e)))
-                .map(|e| (id(e), e.orientation() == Orientation::Forward))
+                .map(|e| (id(e), (e.orientation() == Orientation::Forward) != reversed))
                 .collect();
             loops.push(walk);
         }
         faces.push(CurvedFace {
-            reversed: shape.orientation() == Orientation::Reversed,
+            reversed,
             shape,
             surface,
             loops,

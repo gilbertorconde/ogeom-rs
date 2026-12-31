@@ -89,6 +89,22 @@ pub(crate) fn same_occurrence(
     .all(|p| a.apply(p).distance(b.apply(p)) <= tol.confusion())
 }
 
+/// A face's wires in its own sense, its outer boundary before its holes. A
+/// face built here stores them so ([`Model::outer_wire`]), and a file may
+/// list them in any order: the holes are read from the chart, and where it
+/// does not tell them apart the stored order stands.
+pub(crate) fn wires_outer_first(
+    model: &Model,
+    face: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Vec<Shape>> {
+    let mut wires = model.children_of(face)?;
+    if let Some(holes) = ogeom_algo::hole_wires(model, face, tol)? {
+        wires.sort_by_key(|w| holes.iter().any(|h| h.is_same(w)));
+    }
+    Ok(wires)
+}
+
 /// An edge's 3D curve and range, placed in the world: the curve moved by
 /// its own location and the occurrence's, the range carried with it where
 /// a placement with a scale rescales the curve's parameter
