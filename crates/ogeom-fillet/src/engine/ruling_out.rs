@@ -207,7 +207,7 @@ fn carried(
             return Ok(None);
         }
     };
-    match super::guards::solid_fits(&scratch, &built.shape, tol) {
+    match super::guards::built_fits(&scratch, &built, tol) {
         Ok(()) => {
             *model = scratch;
             Ok(Some(built))

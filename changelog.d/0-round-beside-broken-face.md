@@ -1,0 +1,3 @@
+- **Fixed: a round is built on a solid that came in failing its check somewhere else.** Every result was held to the kernel's whole check, so one pcurve a hair outside its edge's tolerance, far from the edges asked, refused every round.
+  - A problem of a face, or of what bounds it, that the solid came in with stands as it was. Each is matched one for one, on the same sub-shape or its exact copy, with the same measured figures.
+  - What a round makes or worsens is refused as before, and so is a boundary that crosses itself, faces inward or stands open, whoever made it.

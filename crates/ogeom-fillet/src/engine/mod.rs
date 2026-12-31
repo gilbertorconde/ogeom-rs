@@ -50,6 +50,7 @@ mod fits;
 pub(crate) mod flat_faces;
 mod flush;
 mod guards;
+pub(crate) use guards::holding;
 mod hold_edge;
 pub(crate) mod junction;
 mod law_tools;
@@ -1125,6 +1126,6 @@ pub(crate) fn run(
         }
     }
     // P5.
-    guards::solid_fits(model, &built.shape, tol)?;
+    guards::built_fits(model, &built, tol)?;
     Ok(Some(Built::new(built.shape, history)))
 }

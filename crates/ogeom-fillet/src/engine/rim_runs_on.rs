@@ -211,7 +211,7 @@ pub(crate) fn rounds(
         else {
             return Ok(None);
         };
-        return match super::guards::solid_fits(&scratch, &built.shape, tol) {
+        return match super::guards::built_fits(&scratch, &built, tol) {
             Ok(()) => {
                 *model = scratch;
                 Ok(Some(built))
@@ -293,7 +293,7 @@ pub(crate) fn rounds(
             return Ok(None);
         }
     }
-    let fits = super::guards::solid_fits(&scratch, &unified.shape, tol);
+    let fits = super::guards::solid_fits_over(&scratch, &unified.shape, Some(&history), None, tol);
     match fits {
         Err(e @ ogeom_core::OgeomError::Cancelled) => Err(e),
         // Where the rule's own figure touches itself along an edge (two

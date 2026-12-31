@@ -157,7 +157,7 @@ pub(crate) fn rounds(
         else {
             return Ok(None);
         };
-        return match super::guards::solid_fits(&scratch, &built.shape, tol) {
+        return match super::guards::built_fits(&scratch, &built, tol) {
             Ok(()) => {
                 *model = scratch;
                 Ok(Some(built))
@@ -189,7 +189,7 @@ pub(crate) fn rounds(
     }) {
         return Ok(None);
     }
-    match super::guards::solid_fits(model, &built.shape, tol) {
+    match super::guards::built_fits(model, &built, tol) {
         Ok(()) => Ok(Some(built)),
         Err(e @ ogeom_core::OgeomError::Cancelled) => Err(e),
         Err(_) => Ok(None),
@@ -266,7 +266,7 @@ fn beside_others(
     {
         return Ok(None);
     }
-    match super::guards::solid_fits(&scratch, &built.shape, tol) {
+    match super::guards::built_fits(&scratch, &built, tol) {
         Ok(()) => {
             *model = scratch;
             Ok(Some(built))

@@ -46,7 +46,7 @@ pub(super) fn applied(
     for edge in edges {
         built.history.delete(edge);
     }
-    super::guards::solid_fits(model, &built.shape, tol)?;
+    super::guards::built_fits(model, &built, tol)?;
     Ok(Some(built))
 }
 

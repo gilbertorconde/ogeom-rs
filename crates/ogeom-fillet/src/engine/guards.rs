@@ -7,7 +7,8 @@
 //! edge (one surface, facing opposite ways), which neither a volume nor a
 //! check of each face alone would see; two elementary surfaces of
 //! different kinds meeting so form a cusp edge, not a fold. A guard that fails is a refusal,
-//! never a search for another construction.
+//! never a search for another construction. A solid that comes in failing the
+//! check is held to what the blend did ([`holding`]).
 
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::Curve3d as _;
@@ -191,32 +192,210 @@ fn may_coincide(model: &Model, a: &Shape, b: &Shape) -> bool {
     }
 }
 
+/// The solid a request asks its rounds of, as it came in.
+struct Incoming {
+    model: Model,
+    solid: Shape,
+    /// What is wrong with its faces, read when first asked for.
+    problems: core::cell::OnceCell<Vec<ogeom_algo::Problem>>,
+}
+
+impl Incoming {
+    /// What the kernel's check finds on the solid's faces and what bounds
+    /// them, each read for itself. What only the whole boundary shows (a
+    /// face that crosses another or faces inward, a boundary open or
+    /// enclosing nothing) is not among them: a blend can bring it about on
+    /// a face it left alone, and one such finding can stand for another.
+    fn problems(&self, tol: Tolerances) -> OgeomResult<&[ogeom_algo::Problem]> {
+        if self.problems.get().is_none() {
+            let mut model = self.model.clone();
+            let faces = explore_unique(&model, &self.solid, ShapeType::Face)?;
+            let apart = ogeom_algo::make_compound(&mut model, &faces)?.shape;
+            let found = ogeom_algo::check(&model, &apart, tol)?;
+            // Empty just above, and one thread's own.
+            let _ = self.problems.set(found.problems);
+        }
+        Ok(self.problems.get().map_or(&[], Vec::as_slice))
+    }
+
+    /// Whether edge `e` stands in the solid between faces `a` and `b`.
+    fn joins(&self, e: &Shape, a: &Shape, b: &Shape) -> OgeomResult<bool> {
+        for held in explore_unique(&self.model, &self.solid, ShapeType::Edge)? {
+            if held.is_same(e) {
+                let faces =
+                    ogeom_topo::ancestors_of(&self.model, &self.solid, &held, ShapeType::Face)?;
+                return Ok(
+                    faces.len() == 2 && [a, b].iter().all(|f| faces.iter().any(|g| g.is_same(f)))
+                );
+            }
+        }
+        Ok(false)
+    }
+}
+
+std::thread_local! {
+    /// The solid of the request being built, while one is ([`holding`]).
+    static INCOMING: core::cell::RefCell<Option<std::rc::Rc<Incoming>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// `run` with every guard on a finished solid held to what the blend did,
+/// not to what `solid` already was: a problem the check finds on a
+/// sub-shape of `solid` left as it came (a face broken far from the edges
+/// asked) is the input's, and so is a fold between two of its faces along
+/// an edge they still share. Anything the blend built or changed is held
+/// to the whole check. Nested calls, on the pieces a route makes, keep the
+/// outermost solid.
+pub(crate) fn holding<T>(model: &mut Model, solid: &Shape, run: impl FnOnce(&mut Model) -> T) -> T {
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            INCOMING.with(|held| *held.borrow_mut() = None);
+        }
+    }
+    if INCOMING.with(|held| held.borrow().is_some()) {
+        return run(model);
+    }
+    let incoming = Incoming {
+        model: model.clone(),
+        solid: solid.clone(),
+        problems: core::cell::OnceCell::new(),
+    };
+    INCOMING.with(|held| *held.borrow_mut() = Some(std::rc::Rc::new(incoming)));
+    let _release = Release;
+    run(model)
+}
+
+fn incoming() -> Option<std::rc::Rc<Incoming>> {
+    INCOMING.with(|held| held.borrow().clone())
+}
+
+/// The problems of `found` that are the blend's own: all of them, less
+/// those the solid being held ([`holding`]) already had on the same
+/// sub-shape, said the same way, or on the one `history` made the
+/// problem's sub-shape an exact copy of, said alike ([`said_alike`]). Each
+/// of the solid's problems accounts for one of `found` at most.
+fn own_problems(
+    found: ogeom_algo::Diagnosis,
+    history: Option<&ogeom_algo::History>,
+    tol: Tolerances,
+) -> OgeomResult<Vec<ogeom_algo::Problem>> {
+    let mut problems = found.problems;
+    if !problems.is_empty()
+        && let Some(incoming) = incoming()
+    {
+        let mut had: Vec<&ogeom_algo::Problem> = incoming.problems(tol)?.iter().collect();
+        problems.retain(|p| {
+            let known = had.iter().position(|h| {
+                h.severity == p.severity
+                    && h.kind == p.kind
+                    && ((h.at.is_same(&p.at) && h.what == p.what)
+                        || (history
+                            .and_then(|history| history.copy_of(&h.at))
+                            .is_some_and(|copy| copy.is_same(&p.at))
+                            && said_alike(&h.what, &p.what)))
+            });
+            known.map(|k| had.swap_remove(k)).is_none()
+        });
+    }
+    Ok(problems)
+}
+
+/// Whether two of the check's sentences say one thing of a sub-shape and of
+/// its exact copy: the same words, every measured figure the same to a
+/// millionth of itself (the copy is measured afresh), whole numbers aside
+/// (a copy's edges and wires may be numbered from another).
+fn said_alike(a: &str, b: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
+                    .to_owned()
+            })
+            .collect()
+    };
+    let (a, b) = (words(a), words(b));
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|(a, b)| {
+            a == b
+                || (a.parse::<u64>().is_ok() && b.parse::<u64>().is_ok())
+                || matches!(
+                    (a.parse::<f64>(), b.parse::<f64>()),
+                    (Ok(a), Ok(b)) if (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
+                )
+        })
+}
+
+/// What the kernel's check finds on what tools applied to a solid built,
+/// less what the solid being held ([`holding`]) already was: `built`'s
+/// history tells the copies the booleans made of its faces.
+///
+/// # Errors
+///
+/// As checking the solids.
+pub(super) fn built_problems(
+    model: &Model,
+    built: &ogeom_algo::Built,
+    tol: Tolerances,
+) -> OgeomResult<Vec<ogeom_algo::Problem>> {
+    let found = ogeom_algo::check(model, &built.shape, tol)?;
+    own_problems(found, Some(&built.history), tol)
+}
+
+/// Whether [`built_problems`] finds none.
+///
+/// # Errors
+///
+/// As [`built_problems`].
+pub(super) fn built_soundly(
+    model: &Model,
+    built: &ogeom_algo::Built,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    Ok(built_problems(model, built, tol)?.is_empty())
+}
+
+/// [`solid_fits`] on what was built from the solid being held
+/// ([`holding`]), `built`'s history telling the copies made of its faces.
+///
+/// # Errors
+///
+/// As [`solid_fits`].
+pub(super) fn built_fits(
+    model: &Model,
+    built: &ogeom_algo::Built,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    solid_fits_over(model, &built.shape, Some(&built.history), None, tol)
+}
+
 /// The built solid's own guards: the kernel's check, and no two faces folded
-/// flat along an edge.
+/// flat along an edge, both less what the solid being held already was
+/// ([`holding`]).
 ///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) where
 /// either fails.
 pub(crate) fn solid_fits(model: &Model, solid: &Shape, tol: Tolerances) -> OgeomResult<()> {
-    solid_fits_over(model, solid, None, tol)
+    solid_fits_over(model, solid, None, None, tol)
 }
 
-/// A planar underside can also meet a rational roof in a material cusp.
+/// [`solid_fits`], `history` telling the copies `solid` holds of the solid
+/// being held ([`holding`]), where the caller has it. A planar underside can
+/// also meet a rational roof in a material cusp.
 /// Prove separation on the actual net, not from the angle at the edge.
 pub(super) fn solid_fits_over(
     model: &Model,
     solid: &Shape,
+    history: Option<&ogeom_algo::History>,
     underside: Option<(&Shape, crate::round::transfinite::Wall)>,
     tol: Tolerances,
 ) -> OgeomResult<()> {
     let found = ogeom_algo::check(model, solid, tol)?;
-    if !found.is_valid() {
-        ogeom_bail!(
-            Construction,
-            "the blended solid fails its check: {:?}",
-            found.problems
-        );
+    let own = own_problems(found, history, tol)?;
+    if !own.is_empty() {
+        ogeom_bail!(Construction, "the blended solid fails its check: {own:?}");
     }
     for e in explore_unique(model, solid, ShapeType::Edge)? {
         let faces = ogeom_topo::ancestors_of(model, solid, &e, ShapeType::Face)?;
@@ -236,6 +415,10 @@ pub(super) fn solid_fits_over(
                 && may_coincide(model, a, b)
                 && !underside
                     .is_some_and(|(floor, wall)| separated_roof(model, floor, wall, a, b, tol))
+                && !match incoming() {
+                    Some(incoming) => incoming.joins(&e, a, b)?,
+                    None => false,
+                }
             {
                 ogeom_bail!(
                     Construction,
@@ -459,4 +642,95 @@ fn normal_near(model: &Model, face: &Shape, at: Point, tol: Tolerances) -> Ogeom
         });
     }
     Ok(ogeom_algo::face_normal(model, face, tol)?.1)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test code")]
+mod tests {
+    use super::*;
+    use ogeom_math::Frame;
+    use ogeom_topo::NodeData;
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// A drum of radius 2 and height 5, and the vertices of its foot and its
+    /// top.
+    fn drum(model: &mut Model) -> (Shape, Shape, Shape) {
+        let solid = ogeom_algo::make_cylinder(model, Frame::WORLD, 2.0, 5.0, T)
+            .unwrap()
+            .shape;
+        let vertices = explore_unique(model, &solid, ShapeType::Vertex).unwrap();
+        let at = |z: f64| {
+            let near = |v: &&Shape| {
+                let point = model.node(v).unwrap().data().as_vertex().unwrap().point;
+                (point.z - z).abs() < 1e-9
+            };
+            vertices.iter().find(near).unwrap().clone()
+        };
+        let (foot, top) = (at(0.0), at(5.0));
+        (solid, foot, top)
+    }
+
+    fn lift(model: &mut Model, vertex: &Shape, by: f64) {
+        let Some(NodeData::Vertex(data)) = model.node_mut(vertex).map(ogeom_topo::TShape::data_mut)
+        else {
+            panic!("not a vertex")
+        };
+        data.point += Vector::new(0.0, 0.0, by);
+    }
+
+    /// A drum whose foot's vertex stands off its curves fits while it is the
+    /// solid held, as it came. The same defect on the vertex of its top, or
+    /// grown on the foot's own, is the blend's and refuses it.
+    #[test]
+    fn a_held_solid_s_defect_stands_and_another_or_a_grown_one_does_not() {
+        let mut model = Model::new();
+        let (solid, foot, top) = drum(&mut model);
+        lift(&mut model, &foot, 0.01);
+        assert!(solid_fits(&model, &solid, T).is_err(), "held to the whole");
+        holding(&mut model, &solid, |model| {
+            solid_fits(model, &solid, T).unwrap();
+            let mut other = model.clone();
+            lift(&mut other, &top, 0.01);
+            assert!(solid_fits(&other, &solid, T).is_err(), "a second vertex");
+            let mut grown = model.clone();
+            lift(&mut grown, &foot, 0.01);
+            assert!(solid_fits(&grown, &solid, T).is_err(), "the first, grown");
+        });
+        assert!(solid_fits(&model, &solid, T).is_err(), "no longer held");
+    }
+
+    /// A box with one side turned inward came in so, and is refused still:
+    /// only the whole boundary shows it.
+    #[test]
+    fn a_held_solid_s_inward_face_is_refused_still() {
+        let mut model = Model::new();
+        let block = ogeom_algo::make_box(&mut model, Frame::WORLD, (2.0, 3.0, 4.0), T)
+            .unwrap()
+            .shape;
+        let mut faces = explore_unique(&model, &block, ShapeType::Face).unwrap();
+        faces[0] = faces[0].reversed();
+        let shell = ogeom_algo::make_shell(&mut model, &faces).unwrap().shape;
+        let solid = ogeom_algo::make_solid(&mut model, &[shell]).unwrap().shape;
+        holding(&mut model, &solid, |model| {
+            assert!(solid_fits(model, &solid, T).is_err());
+        });
+    }
+
+    /// A copy's sentence may number its edges anew and differ in a figure's
+    /// last digits; another figure or another word is another defect.
+    #[test]
+    fn a_copy_s_defect_is_said_alike_only_with_the_same_figures() {
+        let said = "edge 3: its curve stops 0.01 from the vertex, outside its tolerance of 1e-7;";
+        let alike = |other: &str| said_alike(said, other);
+        assert!(alike(
+            "edge 5: its curve stops 0.010000000000000002 from the vertex, outside its tolerance of 1e-7;"
+        ));
+        assert!(!alike(
+            "edge 3: its curve stops 0.02 from the vertex, outside its tolerance of 1e-7;"
+        ));
+        assert!(!alike(
+            "edge 3: its pcurve stops 0.01 from the vertex, outside its tolerance of 1e-7;"
+        ));
+    }
 }

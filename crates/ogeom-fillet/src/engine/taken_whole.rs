@@ -111,7 +111,7 @@ pub(crate) fn rounds(
     if far.iter().any(|n| !built.history.trace(n).is_empty()) {
         return Ok(None);
     }
-    match super::guards::solid_fits(&scratch, &built.shape, tol) {
+    match super::guards::built_fits(&scratch, &built, tol) {
         Ok(()) => {
             *model = scratch;
             Ok(Some(built))
