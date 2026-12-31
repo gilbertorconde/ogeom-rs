@@ -34,4 +34,5 @@ mod spline_extrusion;
 mod stated_vertex;
 mod stub_edges;
 mod thin_layers;
+mod tiny_parts;
 mod volume_difference;

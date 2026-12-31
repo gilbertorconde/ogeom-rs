@@ -682,11 +682,12 @@ pub(super) fn normal_at(
     unit_normal(du, dv, tol)
 }
 
-/// The unit normal of two tangents, `None` where they are parallel.
+/// The unit normal of two tangents, `None` where they are parallel, or
+/// collapse as [`ogeom_geom::tangents_collapse`] says.
 pub(super) fn unit_normal(du: Vector, dv: Vector, tol: Tolerances) -> Option<Vector> {
     let cross = du.cross(dv);
     let length = cross.magnitude();
-    if length <= tol.confusion() {
+    if ogeom_geom::tangents_collapse(du, dv, tol) {
         return None;
     }
     Some(cross * (1.0 / length))

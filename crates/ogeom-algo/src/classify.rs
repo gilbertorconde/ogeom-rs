@@ -708,6 +708,10 @@ struct PreparedFace {
     bound: Aabb,
     /// The face's own box, that `bound` pads.
     own: Aabb,
+    /// The box the model keeps for the face, or the one found from its
+    /// geometry, before any allowance for a mesh's chord: a measure of the
+    /// face's size, which may fall short of where the face can be.
+    drawn: Aabb,
     /// How far off the surface a point still lies on the face: the face's
     /// own tolerance, never under the confusion distance.
     reach: f64,
@@ -1277,6 +1281,9 @@ struct Prepared {
     bound: ogeom_math::Aabb,
     centre: Point,
     diagonal: f64,
+    /// The diagonal of the faces' boxes before any allowance for a mesh's
+    /// chord: how large the solid is, for lengths that follow its size.
+    extent: f64,
     ring_chord: f64,
     /// Whether the solid's shells were found closed here.
     checked: bool,
@@ -1522,10 +1529,14 @@ impl SolidBoundary {
             // The box the model keeps for the face where it keeps one: found
             // on a mesh for a surface without a closed form, it may fall
             // short by the mesh's chord.
-            let own = match model.face_bounds(face) {
-                Some(kept) if closed_form(surface) => kept,
-                Some(kept) => kept.expanded(Deflection::default().chord),
+            let held = model.face_bounds(face);
+            let drawn = match held {
+                Some(held) => held,
                 None => crate::measure::shape_bounds(model, face, tol)?,
+            };
+            let own = match held {
+                Some(held) if !closed_form(surface) => held.expanded(Deflection::default().chord),
+                _ => drawn,
             };
             let bound = own.expanded(
                 ring_chord + data.tolerance.get() + tol.confusion() * 1e2 + own.diagonal() * 0.02,
@@ -1538,6 +1549,7 @@ impl SolidBoundary {
                 surface: data.surface,
                 bound,
                 own,
+                drawn,
                 reach: tol.confusion().max(data.tolerance.get()),
                 rim: std::sync::OnceLock::new(),
                 seeds: std::sync::OnceLock::new(),
@@ -1580,6 +1592,10 @@ impl SolidBoundary {
         let (Some(centre), diagonal) = (bound.centre(), bound.diagonal()) else {
             ogeom_bail!(Construction, "the boundary bounds nothing");
         };
+        let extent = prepared
+            .iter()
+            .fold(Aabb::EMPTY, |bound, face| bound.union(&face.drawn))
+            .diagonal();
         Ok((
             Prepared {
                 faces: prepared,
@@ -1587,6 +1603,7 @@ impl SolidBoundary {
                 bound,
                 centre,
                 diagonal,
+                extent,
                 ring_chord,
                 checked: check_closed,
                 solid: solid.clone(),
@@ -1597,6 +1614,12 @@ impl SolidBoundary {
             },
             taken,
         ))
+    }
+
+    /// How large the solid is: the diagonal of its faces' boxes, each as
+    /// the model keeps it or as found from its geometry.
+    pub(crate) fn extent(&self) -> f64 {
+        self.prepared.extent
     }
 
     /// The cache this boundary casts its rays through.
@@ -1947,7 +1970,9 @@ impl SolidBoundary {
                     let normal = du.cross(dv);
                     let size = normal.magnitude();
                     // A pole or an apex has no normal to be edge-on to.
-                    if size > tol.confusion() && normal.dot(direction).abs() <= sin * size {
+                    if !ogeom_geom::tangents_collapse(du, dv, tol)
+                        && normal.dot(direction).abs() <= sin * size
+                    {
                         continue;
                     }
                 }
@@ -2143,7 +2168,7 @@ impl SolidBoundary {
                         continue 'directions;
                     };
                     let normal = du.cross(dv);
-                    if normal.magnitude() <= tol.confusion() {
+                    if ogeom_geom::tangents_collapse(du, dv, tol) {
                         // A pole or an apex: no normal, no transversality.
                         continue 'directions;
                     }
@@ -2272,7 +2297,7 @@ impl SolidBoundary {
                     continue;
                 };
                 let normal = du.cross(dv);
-                if normal.magnitude() <= tol.confusion() {
+                if ogeom_geom::tangents_collapse(du, dv, tol) {
                     continue;
                 }
                 // A foot on a crease (a probe's nearest point in a reflex
@@ -2417,7 +2442,7 @@ impl SolidBoundary {
     ) -> Option<Containment> {
         use crate::winding::{WindingMesh, Wound};
         let prepared = &*self.prepared;
-        let finest = (prepared.diagonal * WINDING_FINEST).max(tol.confusion() * 1e3);
+        let finest = prepared.winding_finest(tol);
         let mesh = |chord: f64| {
             WindingMesh::of(model, &prepared.solid, chord, Some(self.kept.meshes()), tol)
                 .map(std::sync::Arc::new)
@@ -2461,9 +2486,45 @@ const WINDING_FINEST: f64 = 1e-5;
 
 impl Prepared {
     /// The chord the faces are first meshed at for winding numbers: a
-    /// thousandth of the solid's size.
+    /// thousandth of the solid's size, never under a thousand confusion
+    /// distances times [`Prepared::winding_share`].
     fn winding_chord(&self, tol: Tolerances) -> f64 {
-        (self.diagonal * 1e-3).max(tol.confusion() * 1e3)
+        let share = self.winding_share(tol);
+        (self.winding_size(share) * 1e-3).max(tol.confusion() * 1e3 * share)
+    }
+
+    /// The finest chord a winding number meshes the faces at, by the same
+    /// measure as [`Prepared::winding_chord`].
+    fn winding_finest(&self, tol: Tolerances) -> f64 {
+        let share = self.winding_share(tol);
+        (self.winding_size(share) * WINDING_FINEST).max(tol.confusion() * 1e3 * share)
+    }
+
+    /// The size the winding chords follow: the diagonal of the faces' boxes,
+    /// padded where a face's box was found on a mesh, or on a solid under a
+    /// tenth of a millimetre across its extent, which the padding would
+    /// swamp.
+    fn winding_size(&self, share: f64) -> f64 {
+        if share < 1.0 {
+            self.extent
+        } else {
+            self.diagonal
+        }
+    }
+
+    /// The share of a thousand confusion distances the winding chords are
+    /// held to: one on a solid a tenth of a millimetre across or more, so
+    /// that a thousandth of it is at least that length; below, the share
+    /// that keeps the floor at a thousandth of its extent, never under ten
+    /// confusion distances.
+    fn winding_share(&self, tol: Tolerances) -> f64 {
+        let floor = tol.confusion() * 1e3;
+        let wanted = self.extent * 1e-3;
+        if wanted >= floor || !wanted.is_finite() {
+            1.0
+        } else {
+            wanted.max(tol.confusion() * 1e1) / floor
+        }
     }
 }
 

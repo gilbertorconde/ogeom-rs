@@ -168,6 +168,33 @@ pub fn make_box(
     box_like(model, &corner_points, tol)
 }
 
+/// `length` as a share of a millimetre, one at a millimetre or more: the
+/// guards below read a solid a millimetre across or more by fixed areas
+/// and volumes, and a smaller one by its heights, so a solid a few
+/// micrometres across is not taken for a flat one.
+fn under_a_millimetre(length: f64, tol: Tolerances) -> f64 {
+    let millimetre = 1.0 / tol.unit();
+    length.min(millimetre) / millimetre
+}
+
+/// Whether `volume`, spanned by `points`, is not a volume: not finite, or
+/// at most a slab one confusion distance thick across the square of the
+/// diagonal of the points' box, the square taken no larger than a
+/// millimetre. Signed volumes are read by their size; `encloses_nothing`
+/// reads one that must face out.
+fn spans_nothing(volume: f64, points: &[Point], tol: Tolerances) -> bool {
+    !volume.is_finite() || encloses_nothing(volume.abs(), points, tol)
+}
+
+/// Whether the signed `volume` faces over `points` enclose is not a volume
+/// facing out: negative, or at most a slab one confusion distance thick
+/// across the square of the diagonal of the points' box, the square taken
+/// no larger than a millimetre.
+fn encloses_nothing(volume: f64, points: &[Point], tol: Tolerances) -> bool {
+    let span = ogeom_math::Aabb::of_points(points).diagonal();
+    volume.is_nan() || volume <= tol.confusion() * under_a_millimetre(span, tol).powi(2)
+}
+
 /// A parallelepiped: the solid spanned at `origin` by three edge vectors.
 ///
 /// A box whose edges need not be square to each other: a corner tool's
@@ -186,7 +213,18 @@ pub fn make_parallelepiped(
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     let volume = edges[0].cross(edges[1]).dot(edges[2]);
-    if !volume.is_finite() || volume.abs() <= tol.confusion() {
+    let [ea, eb, ec] = edges;
+    let corners = [
+        origin,
+        origin + ea,
+        origin + eb,
+        origin + ec,
+        origin + ea + eb,
+        origin + ea + ec,
+        origin + eb + ec,
+        origin + ea + eb + ec,
+    ];
+    if spans_nothing(volume, &corners, tol) {
         ogeom_bail!(
             Construction,
             "a parallelepiped needs three edges that span a volume"
@@ -239,7 +277,8 @@ pub fn make_hexahedron(
         ];
         let n = (b - a).cross(c - a);
         let m = n.magnitude();
-        if !m.is_finite() || m <= tol.confusion() {
+        let side = ogeom_math::Aabb::of_points(&[a, b, c, d]).diagonal();
+        if !m.is_finite() || m <= tol.confusion() * under_a_millimetre(side, tol) {
             ogeom_bail!(Construction, "a hexahedron's face has no area");
         }
         let off = ((d - a).dot(n) / m).abs();
@@ -253,7 +292,7 @@ pub fn make_hexahedron(
     let volume = (corners[1] - corners[0])
         .cross(corners[3] - corners[0])
         .dot(corners[4] - corners[0]);
-    if !volume.is_finite() || volume.abs() <= tol.confusion() {
+    if spans_nothing(volume, &corners, tol) {
         ogeom_bail!(Construction, "a hexahedron's corners span no volume");
     }
     // Wound like a parallelepiped: the first two edges swapped when the
@@ -386,7 +425,7 @@ pub fn make_polyhedron(
             volume += (a - centroid).dot((b - centroid).cross(c - centroid));
         }
     }
-    if volume.is_nan() || volume / 6.0 <= tol.confusion() {
+    if encloses_nothing(volume / 6.0, points, tol) {
         ogeom_bail!(Construction, "a polyhedron's faces span no volume");
     }
     let borrowed: Vec<&[usize]> = wound.iter().map(Vec::as_slice).collect();
@@ -654,7 +693,7 @@ fn faceted_solid_from_loops(
              the shell would not close or its faces disagree in winding"
         );
     }
-    if volume.is_nan() || volume / 6.0 <= tol.confusion() {
+    if encloses_nothing(volume / 6.0, points, tol) {
         ogeom_bail!(Construction, "a faceted solid's faces enclose no volume");
     }
     model.begin_operation();
@@ -684,7 +723,20 @@ fn faceted_faces(
     for (index, loops) in faces_rings.iter().enumerate() {
         let ring_corners = loops[0];
         let origin = points[ring_corners[0]];
-        let normal = Direction::new(ring_normal(points, ring_corners), tol)?;
+        // The normal is twice the ring's area long: a ring whose area is
+        // more than a confusion distance times its perimeter faces a way
+        // however small it is.
+        let twice_area = ring_normal(points, ring_corners);
+        let perimeter: f64 = (0..ring_corners.len())
+            .map(|i| {
+                points[ring_corners[i]].distance(points[ring_corners[(i + 1) % ring_corners.len()]])
+            })
+            .sum();
+        let normal = if twice_area.magnitude() > tol.confusion() * perimeter {
+            Direction::from_ratios(twice_area)?
+        } else {
+            Direction::new(twice_area, tol)?
+        };
         let given = planes
             .get(index)
             .copied()

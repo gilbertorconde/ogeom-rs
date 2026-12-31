@@ -484,6 +484,9 @@ pub(crate) fn trim_sheet_edges(
 pub(crate) struct GSolid {
     pub(crate) solid: Shape,
     pub(crate) faces: Vec<GFace>,
+    /// The diagonal of the boxes the model keeps for the solid's faces:
+    /// how large the solid is, for lengths that follow its size.
+    pub(crate) extent: f64,
     /// The faces set aside, passed through untouched, each with its place
     /// among the solid's faces.
     pub(crate) aside: Vec<(Shape, usize)>,
@@ -1133,9 +1136,33 @@ pub(crate) fn gather(
             .map(|trimmed| std::sync::Arc::new(Curve::Trimmed(Box::new(trimmed))));
         }
     }
+    // How large the solid is: the boxes the model keeps for its faces,
+    // set aside or not, or a gathered face's filter where none is kept.
+    // A face set aside with no box kept is boxed here only while the
+    // solid reads under the size where the lengths that follow it start
+    // to shrink ([`crate::fill::hug_share`]): above it, a larger box
+    // changes nothing.
+    let mut whole = ogeom_math::Aabb::EMPTY;
+    for face in &faces {
+        whole = whole.union(&model.face_bounds(&face.face).unwrap_or(face.filter));
+    }
+    let mut unboxed = Vec::new();
+    for (face, _) in aside.map_or(&[][..], |aside| aside.faces.as_slice()) {
+        match model.face_bounds(face) {
+            Some(kept) => whole = whole.union(&kept),
+            None => unboxed.push(face),
+        }
+    }
+    if whole.diagonal() < crate::fill::HUG_FULL_EXTENT * tol.least_tolerance() {
+        for face in unboxed {
+            whole = whole.union(&ogeom_algo::face_bounds(model, face)?);
+        }
+    }
+    let extent = whole.diagonal();
     Ok(GSolid {
         solid: solid.clone(),
         faces,
+        extent,
         aside: aside.map(|aside| aside.faces.clone()).unwrap_or_default(),
         shared,
         shared_vertices,

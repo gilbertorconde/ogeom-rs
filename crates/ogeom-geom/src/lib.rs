@@ -37,5 +37,5 @@ pub use surface::{
 };
 pub use traits::{
     Continuity, Curve2d, Curve3d, CurveKind, Reversible, Surface, SurfaceCurvature, SurfaceJet,
-    SurfaceKind, Transformable,
+    SurfaceKind, Transformable, tangents_collapse,
 };

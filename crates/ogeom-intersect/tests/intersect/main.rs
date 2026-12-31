@@ -14,3 +14,4 @@ mod offset_surfaces;
 mod plane_cone;
 mod ssi_corpus;
 mod stress;
+mod tiny_sections;

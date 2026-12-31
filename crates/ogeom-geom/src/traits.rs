@@ -19,6 +19,22 @@ use ogeom_core::diag::Channel;
 use ogeom_core::{OgeomResult, Tolerances};
 use ogeom_math::{Direction, Point, Point2, Transform, Vector, Vector2};
 
+/// Whether two chart tangents `du` and `dv` give no normal at the
+/// kernel's resolution, as at a sphere's pole or a cone's apex. Their
+/// cross product is held to the confusion distance times the faster
+/// tangent's length as a share of a millimetre, the share no more than
+/// one: the test then reads how far the slower tangent runs square to the
+/// faster, a length, and a sphere a micrometre across has its normals as a
+/// larger one does. Where the faster tangent runs a millimetre or more per
+/// unit of its parameter, in the model's own unit, the bound is the
+/// confusion distance itself.
+#[must_use]
+pub fn tangents_collapse(du: Vector, dv: Vector, tol: Tolerances) -> bool {
+    let millimetre = 1.0 / tol.unit();
+    let scale = du.magnitude().max(dv.magnitude());
+    du.cross(dv).magnitude() <= tol.confusion() * (scale.min(millimetre) / millimetre)
+}
+
 /// How far past its ends a curve's domain still answers: the parametric
 /// confusion, or a few ulps of the ends themselves where those are large.
 /// A line's unbounded domain ends at a billion, where one ulp is a tenth of
@@ -519,13 +535,33 @@ pub trait Surface {
         // tangent vanishes, and a test relative to the *product* would find the
         // cross product large by comparison and call the point healthy.
         let scale = du.magnitude().max(dv.magnitude());
-        if du.cross(dv).magnitude() <= tol.angular() * scale * scale {
+        let cross = du.cross(dv);
+        // An analytic surface's tangents run as fast as the surface is
+        // large, and so does a swept surface's along its sweep: slow ones
+        // mean a small surface, and the collapse is read as a length. A
+        // patch's tangents follow its knots and control net as much as its
+        // size, and its cross product, as a trimmed or offset surface's, is
+        // held to the confusion distance as it stands.
+        let collapsed = match self.kind() {
+            SurfaceKind::Bezier
+            | SurfaceKind::BSpline
+            | SurfaceKind::Trimmed
+            | SurfaceKind::Offset => cross.magnitude() <= tol.confusion(),
+            SurfaceKind::Plane
+            | SurfaceKind::Cylinder
+            | SurfaceKind::Cone
+            | SurfaceKind::Sphere
+            | SurfaceKind::Torus
+            | SurfaceKind::Revolution
+            | SurfaceKind::Extrusion => tangents_collapse(du, dv, tol),
+        };
+        if cross.magnitude() <= tol.angular() * scale * scale || collapsed {
             return Err(ogeom_core::ogeom_err!(
                 Construction,
                 "surface is degenerate at ({u}, {v}); no normal is determined"
             ));
         }
-        Direction::new(du.cross(dv), tol)
+        Direction::from_ratios(cross)
     }
 
     /// The principal curvatures and directions at `(u, v)`.

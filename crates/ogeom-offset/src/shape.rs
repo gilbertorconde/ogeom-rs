@@ -3017,7 +3017,12 @@ fn rebuilt_in(
             first_error.map_or_else(String::new, |e| format!(": {e}"))
         );
     };
-    if !mass.is_finite() || mass <= tol.confusion() {
+    // The volume a part a millimetre across or more collapses under, held
+    // in proportion to the square of a smaller part's size: a part a few
+    // micrometres across encloses far less than it and stands.
+    let millimetre = 1.0 / tol.unit();
+    let collapsed = tol.confusion() * (size.min(millimetre) / millimetre).powi(2);
+    if !mass.is_finite() || mass <= collapsed {
         ogeom_bail!(Construction, "the offset collapses the solid");
     }
 

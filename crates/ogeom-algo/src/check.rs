@@ -552,12 +552,40 @@ pub fn inside_out_faces_kept(
 
 /// The boundary of `solid` its faces are probed against, as
 /// [`inside_out_faces`] builds it.
+///
+/// Its rings are drawn at ten thousand confusion distances, or at a
+/// hundredth of the solid's extent where that is shorter, never under ten
+/// confusion distances: see [`probe_share`].
 pub(crate) fn probe_boundary(
     model: &Model,
     solid: &Shape,
     tol: Tolerances,
 ) -> OgeomResult<crate::SolidBoundary> {
-    crate::SolidBoundary::of(model, solid, tol.confusion() * 1e4, tol)
+    let chord = tol.confusion() * 1e4;
+    let boundary = crate::SolidBoundary::of(model, solid, chord, tol)?;
+    let share = probe_share(&boundary, tol);
+    if share < 1.0 {
+        return crate::SolidBoundary::of(model, solid, chord * share, tol);
+    }
+    Ok(boundary)
+}
+
+/// The share of their lengths at ordinary sizes a probe's lengths take
+/// against `boundary`: its ring chord, the trim it draws a face at, and
+/// the first and shortest steps it reads a face's sides at. One where the
+/// solid's extent is at least a hundred times the ordinary ring chord of
+/// ten thousand confusion distances; below that, the share that holds the
+/// chord to a hundredth of the extent, so the probe reads a part a few
+/// micrometres across as it reads one a tenth of a millimetre across. The
+/// chord is held at ten confusion distances or more.
+pub(crate) fn probe_share(boundary: &crate::SolidBoundary, tol: Tolerances) -> f64 {
+    let chord = tol.confusion() * 1e4;
+    let wanted = boundary.extent() * 1e-2;
+    if wanted >= chord || !wanted.is_finite() {
+        1.0
+    } else {
+        wanted.max(tol.confusion() * 1e1) / chord
+    }
 }
 
 /// The faces of `faces` whose probe against `boundary` finds material on
@@ -702,8 +730,10 @@ fn face_places(
     let placement = face.transform(model.datums())?;
     let flip = face.orientation() == ogeom_topo::Orientation::Reversed;
     // Twenty times the band a point counts as on the face within, and
-    // never below a thousand confusion distances.
-    let shortest = data.tolerance.get().max(tol.confusion() * 1e3) * 20.0;
+    // never below a thousand confusion distances at ordinary sizes, the
+    // probe's share of that on a smaller solid.
+    let share = probe_share(boundary, tol);
+    let shortest = data.tolerance.get().max(tol.confusion() * 1e3 * share) * 20.0;
     // The band a point counts as on the face's boundary within.
     let on_face = tol.confusion().max(data.tolerance.get());
     let mut trim: Option<crate::classify::FaceTrim<'_>> = None;
@@ -732,7 +762,7 @@ fn face_places(
         // every place asked.
         if trim.is_none() {
             let held = Deflection {
-                chord: tol.confusion() * 1e4,
+                chord: tol.confusion() * 1e4 * share,
                 ..Deflection::default()
             };
             trim = Some(boundary.probe_trim(model, face, surface, held, tol)?);
@@ -747,7 +777,7 @@ fn face_places(
         if flip {
             outward = -outward;
         }
-        let first = (size.sqrt() * 0.05).max(tol.confusion() * 1e5);
+        let first = (size.sqrt() * 0.05).max(tol.confusion() * 1e5 * share);
         let mut place = Place {
             point,
             outward,

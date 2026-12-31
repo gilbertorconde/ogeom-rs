@@ -281,7 +281,36 @@ pub fn offset_wire(
         1.0
     } else {
         let area = twice_signed_area(&pieces);
-        if area.abs() <= tol.confusion() {
+        // `area` is twice the area enclosed, held to a strip half a
+        // confusion distance wide along the diagonal of the box about the
+        // wire's pieces, the diagonal taken no longer than a millimetre: a
+        // wire a millimetre across or more is read by a fixed area, a
+        // smaller one by its width, so a wire a few micrometres across
+        // still encloses one.
+        let (mut low, mut high) = (
+            Point2::new(f64::MAX, f64::MAX),
+            Point2::new(f64::MIN, f64::MIN),
+        );
+        let mut take = |p: Point2, reach: f64| {
+            low = Point2::new(low.x.min(p.x - reach), low.y.min(p.y - reach));
+            high = Point2::new(high.x.max(p.x + reach), high.y.max(p.y + reach));
+        };
+        for piece in &pieces {
+            match piece {
+                Piece::Seg { from, to } => {
+                    take(*from, 0.0);
+                    take(*to, 0.0);
+                }
+                Piece::Arc { centre, radius, .. } => take(*centre, *radius),
+            }
+        }
+        let span = if pieces.is_empty() {
+            0.0
+        } else {
+            low.distance(high)
+        };
+        let millimetre = 1.0 / tol.unit();
+        if area.abs() <= tol.confusion() * (span.min(millimetre) / millimetre) {
             ogeom_bail!(Construction, "the wire encloses no area to offset");
         }
         area.signum()
