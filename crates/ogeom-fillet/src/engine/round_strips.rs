@@ -213,8 +213,9 @@ pub(crate) fn round(
     // A straight strip's cylinder over its own stations, from the least of
     // its corners' to the greatest: a surface reaching past its face's trim
     // is one more thing a later operation reads. An end whose two corners
-    // stand at different stations (a leaning cap) is widened by a radius,
-    // for its arc between them.
+    // stand at different stations (a leaning cap), or on a plane leaning
+    // straight away from the edge, is widened by a radius, or by as far as
+    // the plane rises over one, for its arc between them.
     for strip in &mut strips {
         let SurfaceGeometry::Cylinder(c) = &strip.surface else {
             continue;
@@ -248,10 +249,12 @@ pub(crate) fn round(
                 return Ok(None);
             };
             let (s0, s1) = ((c0.point - o).dot(u), (c1.point - o).dot(u));
-            let lean = if (s0 - s1).abs() > tol.confusion() {
-                cyl.radius()
-            } else {
-                0.0
+            let lean = match leaning_end(&curved, strip.faces, v, u, tol) {
+                Some((_, _, across)) => {
+                    cyl.radius() * ((1.0 - across * across).sqrt() / across).max(1.0)
+                }
+                None if (s0 - s1).abs() > tol.confusion() => cyl.radius(),
+                None => 0.0,
             };
             lo = lo.min(s0.min(s1) - lean);
             hi = hi.max(s0.max(s1) + lean);
@@ -647,6 +650,13 @@ fn straight(
                 });
             }
         }
+        // An end on one plane leaning off square to the edge: the round
+        // ends on it, so what stands behind it there is clear too.
+        for (v, square) in [(e.ends.0, u), (e.ends.1, -u)] {
+            if let Some(plane) = end_plane(model, curved, faces, v, &feet, square, tol)? {
+                outside.push(plane);
+            }
+        }
         if convex {
             let w = mid - centre;
             let w = w / w.magnitude();
@@ -739,6 +749,76 @@ fn hung_under(
         }
     }
     Ok(under)
+}
+
+/// The plane of the one face meeting a straight strip's two, `faces`, at
+/// its vertex `v`, where it leans off square to the edge: the face, its
+/// normal the way `square` runs along the edge, and the cosine between the
+/// two. `None` where another count of faces meets there, or the face is
+/// curved, square to the edge or runs along it.
+fn leaning_end(
+    curved: &Curved,
+    faces: [usize; 2],
+    v: Id,
+    square: Vector,
+    tol: Tolerances,
+) -> Option<(usize, Vector, f64)> {
+    let mut at_v = (0..curved.faces.len()).filter(|fi| {
+        !faces.contains(fi)
+            && curved.faces[*fi].loops.iter().flatten().any(|(x, _)| {
+                let c = &curved.edges[x];
+                c.ends.0 == v || c.ends.1 == v
+            })
+    });
+    let (Some(fi), None) = (at_v.next(), at_v.next()) else {
+        return None;
+    };
+    let SurfaceGeometry::Plane(plane) = &curved.faces[fi].surface else {
+        return None;
+    };
+    let n = plane.plane().normal().vector();
+    let n = if n.dot(square) < 0.0 { -n } else { n };
+    let across = n.dot(square);
+    (across < 1.0 - tol.angular() && across > LEAVING).then_some((fi, n, across))
+}
+
+/// The half-space behind the plane a straight strip ends on at its vertex
+/// `v`, as [`HalfSpaces::Below`](ogeom_algo::HalfSpaces::Below): where that
+/// plane leans off square to the edge ([`leaning_end`], `square` the edge's
+/// direction into the strip from `v`) and the strip's contacts, lines along
+/// the edge through `feet`, cross it on its face, so the cap the assembly
+/// cuts there stands on it. `None` otherwise: the end is read square.
+///
+/// # Errors
+///
+/// As classifying a point on the face.
+fn end_plane(
+    model: &Model,
+    curved: &Curved,
+    faces: [usize; 2],
+    v: Id,
+    feet: &[Point; 2],
+    square: Vector,
+    tol: Tolerances,
+) -> OgeomResult<Option<ogeom_algo::HalfSpaces>> {
+    let Some((fi, normal, across)) = leaning_end(curved, faces, v, square, tol) else {
+        return Ok(None);
+    };
+    let at = curved.points[&v];
+    let fine = ogeom_mesh::Deflection {
+        chord: tol.confusion() * 10.0,
+        ..Default::default()
+    };
+    for foot in feet {
+        let crossing = *foot + square * ((at - *foot).dot(normal) / across);
+        if matches!(
+            ogeom_algo::classify_on_face(model, &curved.faces[fi].shape, crossing, fine, tol)?,
+            ogeom_algo::Containment::Out
+        ) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(ogeom_algo::HalfSpaces::Below { normal, at }))
 }
 
 /// How far off a straight edge's line another edge must leave it, as a

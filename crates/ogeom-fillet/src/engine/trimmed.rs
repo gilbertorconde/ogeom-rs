@@ -1254,12 +1254,14 @@ fn material(curved: &Curved, face: usize) -> Option<ogeom_algo::HalfSpaces> {
 }
 
 /// Whether a strip's end from `p` to `q`, by its section, lies on `face`:
-/// a plane holding both ends and, for an arc, its centre.
+/// a plane holding both ends and, for an arc, its centre, or `leaning`, the
+/// plane cutting a straight strip aslant.
 fn flush(
     face: &super::curved::CurvedFace,
     kind: &Section,
     p: Point,
     q: Point,
+    leaning: bool,
     tol: Tolerances,
 ) -> OgeomResult<bool> {
     let SurfaceGeometry::Plane(plane) = &face.surface else {
@@ -1276,6 +1278,18 @@ fn flush(
             Section::Arc {
                 spine: Curve::BSpline(_),
             } => true,
+            // A straight strip is cut exactly by a plane leaning off square
+            // to it ([`skew_control`], as `section` builds it): its end lies
+            // on the face's plane once the plane holds both corners. Not
+            // where a vertex of the sheet is capped: a band stopped at a cap
+            // there is run on by the routes that take it whole.
+            Section::Arc {
+                spine: spine @ Curve::Line(line),
+            } => {
+                let across = plane.normal().vector().dot(line.axis().direction.vector());
+                (leaning && across.abs() > tol.angular())
+                    || on(spine.point_at(param_on(spine, spine.domain(), p, tol)?, tol)?)
+            }
             Section::Arc { spine } => {
                 on(spine.point_at(param_on(spine, spine.domain(), p, tol)?, tol)?)
             }

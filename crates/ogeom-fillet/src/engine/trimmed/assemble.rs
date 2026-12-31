@@ -807,12 +807,24 @@ pub(super) fn assemble_widened(
                 let (a, b) = (points.points[i], points.points[j]);
                 let centre = spine.point_at(param_on(spine, spine.domain(), a, tol)?, tol)?;
                 let far = spine.point_at(param_on(spine, spine.domain(), b, tol)?, tol)?;
-                if centre.distance(far) > tol.confusion() {
-                    // Its corners at two stations: on a torus, the curve
-                    // running evenly in both its angles; on a straight
-                    // strip, the strip cut by the plane through both (the
-                    // face it ends flush on, or the one holding square to
-                    // the axis the chord of the section at the first).
+                // A straight strip whose corners stand at one station, on a
+                // plane leaning straight away from it: the plane passes
+                // the axis's point there by.
+                let leaning = match (spine, cut) {
+                    (Curve::Line(line), Some(SurfaceGeometry::Plane(plane))) => {
+                        let plane = plane.plane();
+                        let off = |x: Point| plane.signed_distance_to(x).abs() > tol.confusion();
+                        let across = plane.normal().vector().dot(line.axis().direction.vector());
+                        across.abs() > tol.angular() && off(centre) && !off(a) && !off(b)
+                    }
+                    _ => false,
+                };
+                if leaning || centre.distance(far) > tol.confusion() {
+                    // Its end aslant: on a torus, the curve running evenly
+                    // in both its angles; on a straight strip, the strip
+                    // cut by the plane through both corners (the face it
+                    // ends flush on, or the one holding square to the axis
+                    // the chord of the section at the first).
                     if let SurfaceGeometry::Torus(torus) = &strip.surface {
                         let (curve, range) = torus_skew(&torus.torus(), a, b, tol)?;
                         edges.push(SheetCurve {
@@ -837,7 +849,7 @@ pub(super) fn assemble_widened(
                         made.insert(key, edges.len() - 1);
                         return Ok((edges.len() - 1, ends.0 == i));
                     }
-                    let Curve::Line(_) = spine else {
+                    let Curve::Line(line) = spine else {
                         ogeom_core::ogeom_bail!(
                             Construction,
                             "a strip along a curved spine ending skew"
@@ -849,7 +861,8 @@ pub(super) fn assemble_widened(
                         }
                         _ => None,
                     };
-                    let control = skew_control(centre, far - centre, a, b, normal, tol)?;
+                    let axis = line.axis().direction.vector();
+                    let control = skew_control(centre, far - centre, axis, a, b, normal, tol)?;
                     let (curve, _) = rational_quadratics(&[control], tol)?;
                     edges.push(SheetCurve {
                         ends: (i, j),
@@ -1057,7 +1070,7 @@ pub(super) fn assemble_widened(
         let mut pieces = Vec::with_capacity(hops.len());
         for (a, b, bi) in hops {
             let strip = &bevels[bi];
-            if !flush(face, &strip.section, a, b, tol)? {
+            if !flush(face, &strip.section, a, b, facet_planes.is_empty(), tol)? {
                 return Ok(None);
             }
             pieces.push(section(
@@ -1112,8 +1125,9 @@ pub(super) fn assemble_widened(
                 return Ok(None);
             };
             let normal = plane.plane().normal().vector();
+            let along = far - centre;
             let straight =
-                skew_control(centre, far - centre, lobe.side, lobe.top, Some(normal), tol)?;
+                skew_control(centre, along, along, lobe.side, lobe.top, Some(normal), tol)?;
             let radial = {
                 let d = lobe.top - o;
                 (d - z * d.dot(z)).normalized(tol)?
