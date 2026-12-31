@@ -1351,6 +1351,8 @@ crate = "ogeom-fillet"
 verdict = "partial"
 restriction = """Single edges, tangent chains and full rims blend, constant \
 and variable radius, and the corner where three blends meet is closed. \
+A face standing on a trimmed surface is read on the surface under the trim, \
+the solid left on it; a trim bounding a face with no wires is kept. \
 Where a convex and a concave round consume their shared triangular face \
 beside a sharp concave edge, a common planar end can trim both strips \
 and their signed corner. Both outer contacts must survive and the plane \
