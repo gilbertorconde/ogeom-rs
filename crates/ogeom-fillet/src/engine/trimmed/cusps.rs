@@ -470,11 +470,12 @@ pub(super) fn arc_control(
 }
 
 /// A straight strip's end from `a` to `b`, its corners at stations
-/// `along` apart on its axis (`centre` the axis's point at `a`'s): the
-/// strip cut by the plane through both of normal `normal`, or where none is
-/// given the one holding square to the axis the chord of the section at
-/// `a`. That is the arc there carried along the axis onto the plane, an
-/// affine map keeping a rational quadratic arc's weights, so exact.
+/// `along` apart on its axis, which runs along `axis` (`centre` the axis's
+/// point at `a`'s): the strip cut by the plane through both of normal
+/// `normal`, or where none is given (the stations then apart) the one
+/// holding square to the axis the chord of the section at `a`. That is the
+/// arc there carried along the axis onto the plane, an affine map keeping a
+/// rational quadratic arc's weights, so exact.
 ///
 /// # Errors
 ///
@@ -482,6 +483,7 @@ pub(super) fn arc_control(
 pub(super) fn skew_control(
     centre: Point,
     along: Vector,
+    axis: Vector,
     a: Point,
     b: Point,
     normal: Option<Vector>,
@@ -490,10 +492,10 @@ pub(super) fn skew_control(
     let back = b - along;
     let [_, (apex, half), _] = arc_control(centre, a, back, tol)?;
     let normal = normal.unwrap_or_else(|| (b - a).cross(along.cross(back - a)));
-    if normal.dot(along).abs() <= tol.angular() * normal.magnitude() * along.magnitude() {
+    if normal.dot(axis).abs() <= tol.angular() * normal.magnitude() * axis.magnitude() {
         ogeom_core::ogeom_bail!(Construction, "a strip cut along its own axis has no end");
     }
-    let onto = |p: Point| p + along * (normal.dot(a - p) / normal.dot(along));
+    let onto = |p: Point| p + axis * (normal.dot(a - p) / normal.dot(axis));
     Ok([(a, 1.0), (onto(apex), half), (b, 1.0)])
 }
 
