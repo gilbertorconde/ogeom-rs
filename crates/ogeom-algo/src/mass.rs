@@ -79,6 +79,25 @@ pub struct MassProperties {
     /// up to the edge's stated tolerance, and the region it bounds by as
     /// much, so the result then holds to what the edges' tolerances allow:
     /// the boundary's length times the tolerance, for an area.
+    ///
+    /// To rounding means to 1e-12 of each face's own measure, or to the
+    /// rounding of its samples where that is larger. A sample is a point
+    /// of the surface, rounded by about `eps` times the surface's size
+    /// plus each parameter's magnitude times the surface's rate along it,
+    /// and the integral holds to that rounding over the face's span. A
+    /// face 1e-4 across on a ball of radius 1e3, at parameters near π,
+    /// holds to about 1e-8 of its measure. A face far out in its surface's
+    /// chart rounds so too: on a plane framed at the origin, by `eps` times
+    /// the face's distance from the frame's origin. A face whose samples'
+    /// rounding keeps its integral from settling is left to the mesh.
+    ///
+    /// The placement of the shape asked about does not enter: a shape
+    /// moved, turned or mirrored by its own placement is measured where it
+    /// is drawn, and the result carried through the placement. For a
+    /// volume, so is each solid of a compound of several. Any other
+    /// placement, one within the shape or one that scales, places the
+    /// surfaces before they are sampled, and adds about `eps` times the
+    /// distance it moves them to their samples' rounding.
     pub deflection: f64,
 }
 
@@ -212,6 +231,11 @@ pub fn surface_properties(
     tol: Tolerances,
 ) -> OgeomResult<MassProperties> {
     deflection.validate()?;
+    if let Some(carried) = carried_home(model, shape, |home| {
+        surface_properties(model, home, deflection, tol)
+    })? {
+        return Ok(carried);
+    }
     if let Some(exact) = exact_surface_properties(model, shape, tol)? {
         return Ok(exact);
     }
@@ -359,6 +383,11 @@ fn volume_with(
     tol: Tolerances,
 ) -> OgeomResult<MassProperties> {
     deflection.validate()?;
+    if let Some(carried) = carried_home(model, shape, |home| {
+        volume_with(model, home, deflection, turning, kept, tol)
+    })? {
+        return Ok(carried);
+    }
     if let Some(summed) = solid_by_solid(model, shape, deflection, turning, kept, tol)? {
         return Ok(summed);
     }
@@ -868,7 +897,7 @@ fn exact_volume_properties(
             reference,
             tol,
             Moments::zero,
-            |sums, p, n_da, share| sums.add_flux(p - reference, n_da * share),
+            |sums, arm, n_da, share| sums.add_flux(arm, n_da * share),
             Moments::add,
         );
         if let (Ok(found), Some(kept), Some(key)) = (&found, kept, &keys[i]) {
@@ -1034,9 +1063,8 @@ fn exact_surface_properties(
             reference,
             tol,
             Moments::zero,
-            |sums, p, n_da, share| {
+            |sums, q, n_da, share| {
                 let da = n_da.magnitude() * share;
-                let q = p - reference;
                 sums.mass += da;
                 sums.first += q * da;
                 for (i, qi) in [q.x, q.y, q.z].iter().enumerate() {
@@ -1354,16 +1382,16 @@ fn reference_point(faces: &[ExactFace], tol: Tolerances) -> OgeomResult<Point> {
 /// Sum every quadrature sample of a face into an accumulator from `fresh`;
 /// `None` where the face's rule did not settle on what `measure` sums.
 ///
-/// `contribute` receives the world point, the outward-signed `n dA`
-/// already weighted, and the region's share; summing those contributions
-/// *is* the integral.
+/// `contribute` receives the world point less `reference`, the
+/// outward-signed `n dA` already weighted, and the region's share; summing
+/// those contributions *is* the integral.
 fn integrate_face<A: Clone>(
     face: &ExactFace,
     measure: crate::mass_chart::Measure,
     reference: Point,
     tol: Tolerances,
     fresh: impl Fn() -> A,
-    contribute: impl Fn(&mut A, Point, Vector, f64),
+    contribute: impl Fn(&mut A, Vector, Vector, f64),
     merge: impl Fn(&mut A, &A),
 ) -> OgeomResult<Option<A>> {
     let share = face.share();
@@ -1445,6 +1473,23 @@ fn integrate_face<A: Clone>(
                 breaks(u0, u1, angular_u, u_knots, u_period)?,
                 breaks(v0, v1, angular_v, v_knots, v_period)?,
             );
+            // Sampled with the surface moved to its point at the
+            // rectangle's corner, or a swept curve to its own point there,
+            // as a chart face is (see `mass_chart::about_point`): far from
+            // the origin the points and the derivatives keep the face's
+            // own precision.
+            let corner = surface.point_at(u0, v0, tol)?;
+            let origin = crate::mass_chart::about_point(
+                surface,
+                corner,
+                ogeom_math::Point2::new(u0, v0),
+                tol,
+            )
+            .to_vector();
+            let moved = surface
+                .clone()
+                .transformed(&ogeom_math::Transform::translation(-origin), tol)?;
+            let local = split.unpoint(reference) - origin;
             let mut failure = None;
             for uw in u_breaks.windows(2) {
                 let (ua, ub) = (uw[0], uw[1]);
@@ -1458,9 +1503,9 @@ fn integrate_face<A: Clone>(
                             return;
                         }
                         let sample = (|| -> OgeomResult<()> {
-                            let (p, du, dv) = surface.point_d1_at(u, v, tol)?;
+                            let (p, du, dv) = moved.point_d1_at(u, v, tol)?;
                             let n_da = du.cross(dv) * (sign * weight);
-                            contribute(&mut sums, split.point(p), split.area(n_da), share);
+                            contribute(&mut sums, split.arm(p, local), split.area(n_da), share);
                             Ok(())
                         })();
                         if let Err(e) = sample {
@@ -1486,6 +1531,8 @@ fn integrate_face<A: Clone>(
         } => {
             let failure: Option<ogeom_core::OgeomError> = None;
             let turns = 4;
+            // About the centre, as a rectangle is about its corner.
+            let local = split.unpoint(reference) - centre.to_vector();
             for k in 0..turns {
                 #[allow(clippy::cast_precision_loss)]
                 let (ta, tb) = (
@@ -1496,9 +1543,9 @@ fn integrate_face<A: Clone>(
                     if failure.is_some() {
                         return;
                     }
-                    let p = *centre + (*e1 * theta.cos() + *e2 * theta.sin()) * rho;
+                    let p = Point::ORIGIN + (*e1 * theta.cos() + *e2 * theta.sin()) * rho;
                     let n_da = *normal * (sign * rho * weight);
-                    contribute(&mut sums, split.point(p), split.area(n_da), share);
+                    contribute(&mut sums, split.arm(p, local), split.area(n_da), share);
                 });
             }
             match failure {
@@ -2893,6 +2940,50 @@ impl Accumulator {
             inertia,
             deflection,
         }
+    }
+}
+
+/// `shape`'s measure taken by `measure` on the shape at home, without its
+/// own placement, and carried through the placement;
+/// `None` where the shape stands at home already, or its placement scales.
+/// A rigid placement moves, turns or mirrors the measure as it does the
+/// shape, so the measure is the same wherever the shape is placed, and is
+/// taken where the shape is drawn: its samples are rounded against the
+/// shape's own size and not against how far the placement moves it.
+fn carried_home(
+    model: &Model,
+    shape: &Shape,
+    measure: impl FnOnce(&Shape) -> OgeomResult<MassProperties>,
+) -> OgeomResult<Option<MassProperties>> {
+    if shape.location().is_identity() {
+        return Ok(None);
+    }
+    let placement = shape.transform(model.datums())?;
+    if placement.scale_factor().abs() != 1.0 {
+        return Ok(None);
+    }
+    let home = measure(&shape.located(ogeom_topo::Location::identity()))?;
+    // Nothing stands at the origin wherever it is placed.
+    if home.mass == 0.0 {
+        return Ok(Some(home));
+    }
+    Ok(Some(carried(&home, &placement)))
+}
+
+/// `found` carried through `placement`, a rigid motion or mirror: the
+/// centre placed and the inertia about it turned, `M I M^T` for the
+/// placement's linear part `M`, since `I = sum m (|r|^2 E - r r^T)` and
+/// `M` keeps lengths.
+fn carried(found: &MassProperties, placement: &ogeom_math::Transform) -> MassProperties {
+    let linear = Matrix3::from_columns(
+        placement.apply_vector(Vector::new(1.0, 0.0, 0.0)),
+        placement.apply_vector(Vector::new(0.0, 1.0, 0.0)),
+        placement.apply_vector(Vector::new(0.0, 0.0, 1.0)),
+    );
+    MassProperties {
+        centre: placement.apply(found.centre),
+        inertia: linear * found.inertia * linear.transposed(),
+        ..*found
     }
 }
 

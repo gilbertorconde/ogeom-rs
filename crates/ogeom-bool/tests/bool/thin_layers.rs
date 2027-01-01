@@ -106,8 +106,8 @@ fn placements() -> Vec<Placement> {
 
 impl Placement {
     /// Whether this is the placement turned and moved out to a million,
-    /// where cases come out wrong by up to a few tenths of a micron, as on
-    /// main: the outcomes recorded there are what they give.
+    /// where some cases are still refused, as on main: the outcomes
+    /// recorded there are what they give.
     fn far(&self) -> bool {
         self.name == "turned and far"
     }
@@ -328,22 +328,7 @@ fn a_slab_on_one_side_of_a_block_is_kept_at_every_width() {
             common: 1.0 - w,
         },
         |w| w,
-        |place, w, _, name, swap| {
-            let far: &[(f64, &str, bool, f64)] = &[
-                (1.5e-7, "fuse", false, 8.000_000_349_768),
-                (2e-7, "fuse", false, 8.000_000_466_631),
-                (4e-7, "fuse", false, 8.000_000_933_141),
-                (4e-7, "common", false, 0.999_999_999_986_5),
-                (4e-7, "fuse", true, 8.000_000_000_117),
-                (1e-6, "fuse", false, 8.000_002_333_189),
-                (1e-6, "common", false, 0.999_999_999_986_5),
-                (1e-6, "fuse", true, 8.000_000_000_106),
-            ];
-            far.iter()
-                .filter(|&&(at, op, turn, _)| place.far() && at == w && op == name && turn == swap)
-                .map(|&(.., v)| Known::Volume(v))
-                .collect()
-        },
+        |_, _, _, _, _| Vec::new(),
     );
     assert!(failed.is_empty(), "{failed:#?}");
 }
@@ -369,16 +354,7 @@ fn a_box_poking_a_layer_through_another_s_floor_is_kept_at_every_width() {
             common: 0.36 * (0.5 - w),
         },
         |w| 0.36 * w,
-        // Still wrong turned and moved far off: the bump is lost from the
-        // fuse with the block first, the fuse the other way is too big, and
-        // the common is the whole box.
-        |place, w, local, name, swap| match (name, swap) {
-            _ if place.name != "turned and far" || !(SUMMED < w && w < KEPT_FROM) => Vec::new(),
-            ("fuse", false) => vec![Known::Volume(1.0)],
-            ("fuse", true) => vec![Known::Volume(1.0 + 0.6533 * local)],
-            ("common", true) => vec![Known::Volume(0.18)],
-            _ => Vec::new(),
-        },
+        |_, _, _, _, _| Vec::new(),
     );
     assert!(failed.is_empty(), "{failed:#?}");
 }
@@ -483,30 +459,7 @@ fn a_loose_edge_away_from_a_layer_leaves_it_as_it_is() {
                         common: area * (0.5 - w),
                     },
                     |w| area * w,
-                    // Turned and far, as on main, the layer is lost from the
-                    // fuse and kept whole in the common with the box first.
-                    |place, w, _, name, swap| {
-                        if !place.far() {
-                            return Vec::new();
-                        }
-                        let far: &[f64] = match (poke, w == 1e-6, name, swap) {
-                            (true, false, "fuse", false) => &[0.999_999_999_980_3],
-                            (true, true, "fuse", false) => &[0.999_999_999_981_6],
-                            (true, false, "fuse", true) => &[1.000_000_261_325],
-                            (true, true, "fuse", true) => &[1.000_000_653_317],
-                            (true, _, "common", true) => &[0.180_000_000_036_6],
-                            (false, false, "fuse", false) => &[0.999_999_999_983_2],
-                            (false, true, "fuse", false) => &[0.999_999_999_980_1],
-                            (false, false, "fuse", true) => &[1.000_000_227_514],
-                            (false, true, "fuse", true) => &[1.000_000_568_79],
-                            (false, false, "common", true) => &[0.080_000_000_014_59],
-                            (false, true, "common", true) => {
-                                &[0.080_000_000_014_59, 0.079_999_986_678_28]
-                            }
-                            _ => &[],
-                        };
-                        far.iter().map(|&v| Known::Volume(v)).collect()
-                    },
+                    |_, _, _, _, _| Vec::new(),
                 )
                 .into_iter()
                 .map(|f| format!("{which} loose {loose:e}: {f}")),
@@ -1234,13 +1187,15 @@ fn a_wedge_running_to_nothing_is_kept_at_every_angle() {
 /// Each operation on the two solids `make` builds at width `w`, either
 /// first, at every placement: what fails. Every operation must build a
 /// valid result within `layer(w)` of the closed-form volume, the layer
-/// lying within what the faces either side of it state together.
+/// lying within what the faces either side of it state together, and
+/// within the rounding of the poles of the operands' faces that are
+/// fitted splines, `fitted` of area unscaled.
 fn never_refused(
     w: f64,
     make: impl Fn(&mut Model, &Placement, f64) -> (Shape, Shape),
     volumes: impl Fn(f64) -> Volumes,
     layer: impl Fn(f64) -> f64,
-    far: &[(&str, bool, f64)],
+    fitted: f64,
 ) -> Vec<String> {
     let mut failed = Vec::new();
     for place in placements() {
@@ -1262,13 +1217,14 @@ fn never_refused(
                     _ if swap => v.b - v.common,
                     _ => v.a - v.common,
                 });
-                let within = place.volume(layer(local)) * (1.0 + 1e-6) + want.abs() * 1e-12;
-                // The volume recorded for this case turned and far, which it
-                // must still give there.
-                let recorded = far
-                    .iter()
-                    .find(|&&(op, turn, _)| place.far() && op == name && turn == swap)
-                    .map(|&(.., v)| v);
+                // A fitted face's poles are stored where the placement puts
+                // them, each coordinate to `eps` of its size, and so is each
+                // weight: the face stands within twice that of the closed
+                // form, and the solid's volume within that over its area.
+                let reach = place.frame.origin().to_vector().magnitude() + 4.0 * place.scale;
+                let stored = 2.0 * f64::EPSILON * reach * fitted * place.scale.powi(2);
+                let within =
+                    place.volume(layer(local)) * (1.0 + 1e-6) + want.abs() * 1e-12 + stored;
                 let what = match made {
                     Err(e) => Err(e.to_string()),
                     Ok(built) => {
@@ -1277,15 +1233,6 @@ fn never_refused(
                             .map_or(0.0, |p| p.mass);
                         if !diagnosis.is_valid() {
                             Err(format!("invalid: {diagnosis}"))
-                        } else if let Some(v) = recorded {
-                            if (got - v).abs() > within {
-                                Err(format!(
-                                    "the outcome recorded for it no longer occurs: a volume of \
-                                     {got:.12e}, where {v:.12e} is recorded"
-                                ))
-                            } else {
-                                Ok(())
-                            }
                         } else if (got - want).abs() > within {
                             Err(format!(
                                 "a volume of {got:.12e}, where {want:.12e} is exact"
@@ -1335,34 +1282,20 @@ fn a_box_tilted_into_another_s_face_is_cut_out_or_refused_in_either_order() {
             common: w / 8.0,
         },
         |w| w / 8.0,
-        |place, w, _, name, swap| {
-            let far: &[(f64, &str, bool, Known)] = &[
-                (4e-7, "cut", false, Known::Volume(0.999_999_999_858_4)),
-                (4e-7, "fuse", true, Known::Volume(1.124_999_883_316)),
-                (4e-7, "cut", true, Known::Volume(0.125_000_000_031_6)),
-                (1e-6, "cut", false, Known::Volume(0.999_999_999_937_4)),
-                (1e-6, "fuse", true, Known::Volume(1.124_999_666_661)),
-                (1e-6, "cut", true, Known::Volume(0.125_000_000_034)),
-                (4e-6, "fuse", false, Known::Volume(1.124_999_317_709)),
-                (4e-6, "common", false, Known::Refused(UNBUILT)),
-                (4e-6, "cut", false, Known::Volume(0.999_999_756_919_5)),
-            ];
-            match (place.name, swap) {
-                _ if place.far() => far
-                    .iter()
-                    .filter(|(at, op, turn, _)| *at == w && *op == name && *turn == swap)
-                    .map(|(.., k)| match k {
-                        Known::Volume(v) => Known::Volume(*v),
-                        Known::Refused(m) => Known::Refused(m),
-                    })
-                    .collect(),
-                ("turned", false) | ("a tenth", true) | ("ten times", _)
-                    if name == "cut" && w < 1e-6 =>
-                {
-                    vec![Known::Volume(if swap { 0.125 } else { 1.0 })]
+        |place, w, _, name, swap| match (place.name, swap) {
+            _ if place.far() => {
+                if w == 4e-6 && name == "common" && !swap {
+                    vec![Known::Refused(UNBUILT)]
+                } else {
+                    Vec::new()
                 }
-                _ => Vec::new(),
             }
+            ("turned", false) | ("a tenth", true) | ("ten times", _)
+                if name == "cut" && w < 1e-6 =>
+            {
+                vec![Known::Volume(if swap { 0.125 } else { 1.0 })]
+            }
+            _ => Vec::new(),
         },
     );
     assert!(failed.is_empty(), "{failed:#?}");
@@ -1381,13 +1314,6 @@ fn a_layer_within_what_its_faces_state_together_is_never_refused() {
         |r: f64, h: f64| r * r * ((r - h) / r).acos() - (r - h) * (2.0 * r * h - h * h).sqrt();
     let mut failed = Vec::new();
     for w in [1.1e-7, 1.5e-7, SUMMED] {
-        // What the stacked boxes, the slab and the spline drum give turned
-        // and far, at each width.
-        let (stacked, slab) = match w {
-            1.1e-7 => ((1.249_999_963_322, 0.250_000_027_531_7), 8.000_000_256_502),
-            1.5e-7 => ((1.249_999_950_007, 0.250_000_037_511_3), 8.000_000_349_768),
-            _ => ((1.249_999_933_355, 0.250_000_050_006_6), 8.000_000_466_631),
-        };
         failed.extend(never_refused(
             w,
             |model, place, w| {
@@ -1402,7 +1328,7 @@ fn a_layer_within_what_its_faces_state_together_is_never_refused() {
                 common: w,
             },
             |w| w,
-            &[],
+            0.0,
         ));
         failed.extend(never_refused(
             w,
@@ -1418,7 +1344,7 @@ fn a_layer_within_what_its_faces_state_together_is_never_refused() {
                 common: 0.25 * w,
             },
             |w| 0.25 * w,
-            &[("fuse", true, stacked.0), ("cut", true, stacked.1)],
+            0.0,
         ));
         failed.extend(never_refused(
             w,
@@ -1434,7 +1360,7 @@ fn a_layer_within_what_its_faces_state_together_is_never_refused() {
                 common: 1.0 - w,
             },
             |w| w,
-            &[("fuse", false, slab)],
+            0.0,
         ));
         let r = 0.3;
         failed.extend(never_refused(
@@ -1459,7 +1385,7 @@ fn a_layer_within_what_its_faces_state_together_is_never_refused() {
                 common: segment(r, w),
             },
             |w| segment(r, w),
-            &[],
+            0.0,
         ));
         failed.extend(never_refused(
             w,
@@ -1484,11 +1410,8 @@ fn a_layer_within_what_its_faces_state_together_is_never_refused() {
                 common: 2.0 * segment(1.0, w),
             },
             |w| 2.0 * segment(1.0, w),
-            &[
-                ("fuse", false, 38.283_185_035_45),
-                ("cut", false, 6.283_185_035_601),
-                ("fuse", true, 38.283_185_035_45),
-            ],
+            // The drum's side and its two caps.
+            6.0 * pi,
         ));
     }
     assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());

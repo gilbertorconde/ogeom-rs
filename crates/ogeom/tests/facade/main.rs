@@ -56,6 +56,7 @@ mod brep_format;
 mod brep_saved;
 mod built_by_hand;
 mod canonical;
+mod chart_spans;
 mod check_orientation;
 mod classify_curved_seam;
 mod classify_loose_rims;

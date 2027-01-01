@@ -77,6 +77,9 @@ struct Segment {
     t0: f64,
     t1: f64,
     shift: Vector2,
+    /// Whether the pcurve is read with its coordinates exchanged, on a
+    /// chart read transposed (see [`transposed_chart`]).
+    swapped: bool,
     /// The edge's own curve where the pcurve lifts off it by more than the
     /// edge states, for the strip between the two.
     ribbon: Option<Ribbon>,
@@ -333,7 +336,12 @@ fn foot_on(
 impl Segment {
     fn at(&self, t: f64, tol: Tolerances) -> OgeomResult<(Point2, Vector2)> {
         let d = self.curve.derivatives_at(t, 1, tol)?;
-        Ok((Point2::ORIGIN + d[0] + self.shift, d[1]))
+        let (at, along) = if self.swapped {
+            (swap(d[0]), swap(d[1]))
+        } else {
+            (d[0], d[1])
+        };
+        Ok((Point2::ORIGIN + at + self.shift, along))
     }
 }
 
@@ -351,8 +359,16 @@ pub(crate) struct ChartFace {
     sign: f64,
     /// Where the inner integrals start.
     u_ref: f64,
+    /// Whether the chart is read transposed (see [`transposed_chart`]):
+    /// its `u` is a spline's parameter with few knot lines, not an angle,
+    /// and an inner integral is cut at those lines only.
+    swapped: bool,
     /// The chart's size, for weighing a miss against it.
     scale: f64,
+    /// What the surface's evaluation adds to its point beside the point
+    /// itself: its frame's distance from the origin and its radii (see
+    /// [`reach_of_surface`]).
+    reach: f64,
     /// The surface's own knot lines in `u` and in `v`, where panels break:
     /// read once, not once per inner integral.
     knot_lines: (Vec<f64>, Vec<f64>),
@@ -440,6 +456,287 @@ fn knot_lines(surface: &SurfaceGeometry) -> (Vec<f64>, Vec<f64>) {
     }
 }
 
+/// `v` with its two coordinates exchanged.
+const fn swap(v: Vector2) -> Vector2 {
+    Vector2::new(v.y, v.x)
+}
+
+/// How many knot lines along `u` a spline's chart must have before it is
+/// read transposed.
+const TRANSPOSE_LINES: usize = 16;
+
+/// How many times its knot lines along `v` those along `u` must outnumber
+/// before a spline's chart is read transposed.
+const TRANSPOSE_RATIO: usize = 2;
+
+/// `surface` with `u` and `v` exchanged, the same points at the same
+/// parameters, where its knot lines along `u` far outnumber those along
+/// `v`; `None` otherwise. An inner integral runs along `u` and is cut at
+/// every knot line it crosses, and the boundary's panels break at every
+/// knot line too, so a face crossing `m` lines along `u` costs about `m`
+/// squared inner panels read as it stands and `m` times the lines along
+/// `v` read transposed.
+///
+/// A spline patch is transposed as it is. A spline profile swept along a
+/// line is first written as the patch it is, of degree one along the
+/// sweep, its two rows of poles at the ends of `rows`, the stretch of the
+/// sweep the face takes (see [`transposed_stretch`]). The patch stands for
+/// the sweep moved back along itself by `from`: each pole of a row is the
+/// profile's pole plus the direction times the row's parameter less
+/// `from`. With `from` the face's own `v`, and the face carried forward by
+/// as much, every pole is of the profile's size plus a step no longer than
+/// the face's stretch padded, whatever the face's distance along the
+/// sweep, and so are the derivatives made of them. Written at the ends of
+/// a reader's window, a thousand million along, each pole would hold the
+/// profile only to its rounding there; and written where the face stands
+/// a long way along, the profile's derivative would round to that
+/// distance.
+fn transposed_chart(
+    surface: &SurfaceGeometry,
+    rows: (f64, f64),
+    from: f64,
+) -> Option<SurfaceGeometry> {
+    if !transposes(surface) {
+        return None;
+    }
+    match surface {
+        SurfaceGeometry::BSpline(patch) => ogeom_geom::BSplineSurface::rational(
+            patch.v_knots().clone(),
+            patch.u_knots().clone(),
+            patch.grid().transposed(),
+        )
+        .ok()
+        .map(SurfaceGeometry::BSpline),
+        SurfaceGeometry::Extrusion(extrusion) => {
+            let Curve::BSpline(profile) = extrusion.curve() else {
+                return None;
+            };
+            if profile.is_periodic() {
+                return None;
+            }
+            let (e0, e1) = rows;
+            if e0 >= e1 || e0.is_nan() || e1.is_nan() || !from.is_finite() {
+                return None;
+            }
+            let d = extrusion.direction().vector();
+            let mut net = Vec::with_capacity(2 * profile.control_points().len());
+            for e in [e0, e1] {
+                net.extend(
+                    profile
+                        .control_points()
+                        .iter()
+                        .map(|c| ogeom_math::Weighted {
+                            scaled: c.scaled + d * (c.weight * (e - from)),
+                            weight: c.weight,
+                        }),
+                );
+            }
+            let grid = ogeom_math::ControlGrid::new(net, 2, profile.control_points().len()).ok()?;
+            let across = ogeom_math::KnotVector::new(vec![e0, e0, e1, e1], 1).ok()?;
+            ogeom_geom::BSplineSurface::rational(across, profile.knots().clone(), grid)
+                .ok()
+                .map(SurfaceGeometry::BSpline)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `surface`'s knot lines along `u` far outnumber those along `v`
+/// (see [`transposed_chart`]).
+fn transposes(surface: &SurfaceGeometry) -> bool {
+    let (u, v) = knot_lines(surface);
+    u.len() >= TRANSPOSE_LINES && u.len() > TRANSPOSE_RATIO * v.len().max(2)
+}
+
+/// The least and greatest of the coordinate `pick` reads of `curve` over
+/// `range`, or a span holding them: a line's ends, a conic's centre less
+/// and plus its greatest radius, a spline's control hull, a trig curve's
+/// affine part's ends over the raw parameters `range` reads (reversed
+/// where the curve is) widened by its amplitude. `None` for a curve none
+/// of these bounds.
+fn extent(
+    curve: &PlanarCurve,
+    range: (f64, f64),
+    pick: fn(Vector2) -> f64,
+    tol: Tolerances,
+) -> Option<(f64, f64)> {
+    let straight = |c: &PlanarCurve| match c {
+        PlanarCurve::Line(_) => true,
+        PlanarCurve::Trimmed(t) => matches!(t.basis(), PlanarCurve::Line(_)),
+        _ => false,
+    };
+    let around = |centre: Point2, r: f64| {
+        let y = pick(centre.to_vector());
+        Some((y - r, y + r))
+    };
+    match curve {
+        c if straight(c) => {
+            let a = pick(c.derivatives_at(range.0, 0, tol).ok()?[0]);
+            let b = pick(c.derivatives_at(range.1, 0, tol).ok()?[0]);
+            Some((a.min(b), a.max(b)))
+        }
+        PlanarCurve::Circle(c) => around(c.circle().centre(), c.circle().radius()),
+        PlanarCurve::Ellipse(e) => around(e.ellipse().centre(), e.ellipse().major_radius()),
+        PlanarCurve::BSpline(b) => {
+            b.control_points()
+                .iter()
+                .try_fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), c| {
+                    let y = pick(c.scaled.to_vector()) / c.weight;
+                    (c.weight > 0.0).then_some((lo.min(y), hi.max(y)))
+                })
+        }
+        PlanarCurve::Trimmed(t) => extent(t.basis(), t.basis().domain(), pick, tol),
+        PlanarCurve::Offset(o) => {
+            let (lo, hi) = extent(o.basis(), o.basis().domain(), pick, tol)?;
+            let r = o.distance().abs();
+            Some((lo - r, hi + r))
+        }
+        PlanarCurve::Trig(t) => {
+            // A reversed trig curve reads its raw parts at `d0 + d1 - u`.
+            let (d0, d1) = t.domain();
+            let (a, b) = if t.is_reversed() {
+                (d0 + d1 - range.1, d0 + d1 - range.0)
+            } else {
+                range
+            };
+            let affine = |s: f64| pick(t.constant().to_vector()) + pick(t.linear()) * s;
+            let (lo, hi) = (affine(a).min(affine(b)), affine(a).max(affine(b)));
+            let r = pick(t.cosine()).abs() + pick(t.sine()).abs();
+            Some((lo - r, hi + r))
+        }
+        _ => None,
+    }
+    .filter(|(lo, hi)| lo.is_finite() && hi.is_finite())
+}
+
+/// The chart box a face's pcurves stay inside (see [`extent`]), and its
+/// edges' greatest tolerance; `None` where a pcurve cannot be bounded.
+fn chart_box(
+    model: &Model,
+    face: &Shape,
+    surface: ogeom_topo::SurfaceId,
+    tol: Tolerances,
+) -> OgeomResult<Option<(Point2, Point2, f64)>> {
+    let (mut lo, mut hi, mut slack) = (
+        Point2::new(f64::INFINITY, f64::INFINITY),
+        Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        0.0_f64,
+    );
+    for wire in model.ordered_children_of(face)? {
+        for edge in model.ordered_children_of(&wire)? {
+            let Some(data) = model.node(&edge).and_then(|n| n.data().as_edge()) else {
+                return Ok(None);
+            };
+            let (ids, range) = match data.pcurve_for(surface, edge.location()) {
+                Some(EdgeRepr::PCurve { curve, range, .. }) => (vec![*curve], *range),
+                Some(EdgeRepr::Seam {
+                    forward,
+                    reversed,
+                    range,
+                    ..
+                }) => (vec![*forward, *reversed], *range),
+                _ => return Ok(None),
+            };
+            slack = slack.max(data.tolerance.get());
+            for id in ids {
+                let Some(curve) = model.geometry().pcurve(id) else {
+                    return Ok(None);
+                };
+                let (Some(x), Some(y)) = (
+                    extent(curve, range, |p| p.x, tol),
+                    extent(curve, range, |p| p.y, tol),
+                ) else {
+                    return Ok(None);
+                };
+                lo = Point2::new(lo.x.min(x.0), lo.y.min(y.0));
+                hi = Point2::new(hi.x.max(x.1), hi.y.max(y.1));
+            }
+        }
+    }
+    Ok((lo.x <= hi.x && lo.y <= hi.y).then_some((lo, hi, slack)))
+}
+
+/// How many times its own extent a face may stand from zero along the
+/// parameter a transposed chart integrates across before the chart is not
+/// transposed, unless the chart as it stands integrates across a parameter
+/// standing as far.
+const TRANSPOSE_REACH: f64 = 64.0;
+
+/// How many times the size of its profile a swept patch's rows may stand
+/// apart along the sweep: the poles of each row carry the profile and the
+/// row's distance, so the derivative across the profile rounds to `eps`
+/// times that distance.
+const TRANSPOSE_SLENDER: f64 = 1024.0;
+
+/// The size of the box holding a swept spline's own poles; `None` for any
+/// other surface.
+fn profile_size(surface: &SurfaceGeometry) -> Option<f64> {
+    let SurfaceGeometry::Extrusion(sweep) = surface else {
+        return None;
+    };
+    let ogeom_geom::Curve::BSpline(profile) = sweep.curve() else {
+        return None;
+    };
+    let poles: Vec<Point> = profile
+        .control_points()
+        .iter()
+        .map(|c| Point::from_vector(c.scaled.to_vector() / c.weight))
+        .collect();
+    Some(ogeom_math::Aabb::of_points(&poles).diagonal())
+}
+
+/// Where a face inside the chart box `lo`, `hi` with edges of tolerance up
+/// to `slack` is read on a transposed chart: `Some` of the stretch along
+/// `v` a swept spline's patch is written over, `None` where the chart is
+/// read as it stands.
+///
+/// An inner integral runs from a reference to each point of the boundary,
+/// and its length is the difference of their parameters, each rounded to
+/// its own size: a face standing far from zero along the parameter the
+/// inner integrals run along is integrated to `eps` times its distance
+/// over its extent. Transposed, they run along what was `v`, so a chart is
+/// transposed only where `v` stands no further from zero, against the
+/// face's extent along it, than `u` does, or than [`TRANSPOSE_REACH`]
+/// extents. The stretch is the face's along `v`, padded each way by its
+/// width and twice the edges' greatest tolerance, so that every parameter
+/// the chart reads (a pcurve's point, an edge's foot on the surface, a
+/// sample between them) lies inside. A sweep, its `profile` the size
+/// [`profile_size`] gives, is transposed only where its stretch is at most
+/// [`TRANSPOSE_SLENDER`] times that.
+fn transposed_stretch(
+    lo: Point2,
+    hi: Point2,
+    slack: f64,
+    profile: Option<f64>,
+) -> Option<(f64, f64)> {
+    let reach = |a: f64, b: f64| a.abs().max(b.abs()) / (b - a);
+    let (across, along) = (reach(lo.x, hi.x), reach(lo.y, hi.y));
+    let pad = (hi.y - lo.y) + 2.0 * slack;
+    let rows = (lo.y - pad, hi.y + pad);
+    let slender = profile.is_some_and(|size| rows.1 - rows.0 > TRANSPOSE_SLENDER * size);
+    (lo.y < hi.y && along <= across.max(TRANSPOSE_REACH) && pad.is_finite() && !slender)
+        .then_some(rows)
+}
+
+/// The sizes an analytic surface's evaluation sums beside its point: its
+/// frame's origin and its radii, each standing to its own rounding. A
+/// spline's point is a convex sum of its poles near the face, which the
+/// point's own size stands for, and so is a curve swept or revolved.
+fn reach_of_surface(surface: &SurfaceGeometry) -> f64 {
+    let at = |p: Point| p.to_vector().magnitude();
+    match surface {
+        SurfaceGeometry::Plane(s) => at(s.plane().frame().origin()),
+        SurfaceGeometry::Cylinder(s) => at(s.cylinder().frame().origin()) + s.cylinder().radius(),
+        SurfaceGeometry::Cone(s) => at(s.cone().frame().origin()) + s.cone().reference_radius(),
+        SurfaceGeometry::Sphere(s) => at(s.sphere().centre()) + s.sphere().radius(),
+        SurfaceGeometry::Torus(s) => {
+            let torus = s.torus();
+            at(torus.centre()) + torus.major_radius() + torus.minor_radius()
+        }
+        _ => 0.0,
+    }
+}
+
 fn loops_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Option<ChartFace>> {
     let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
         return Ok(None);
@@ -450,11 +747,12 @@ fn loops_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Option<
     if !integrable(surface) {
         return Ok(None);
     }
-    let Some(walked) = walked(model, face, true, tol)? else {
+    let Some(walked) = walked(model, face, true, true, tol)? else {
         return Ok(None);
     };
-    let (u0, u1) = surface.domain().0;
-    let u_ref = if surface.is_periodic_u() {
+    // The placed chart, which is the surface's, or its transposed.
+    let (u0, u1) = walked.placed.domain().0;
+    let u_ref = if walked.placed.is_periodic_u() {
         walked.lo.x
     } else {
         walked.lo.x.clamp(u0, u1)
@@ -462,6 +760,7 @@ fn loops_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Option<
     let knot_lines = knot_lines(&walked.placed);
     let Walked {
         placed,
+        swapped,
         split,
         loops,
         wholes,
@@ -524,7 +823,7 @@ fn loops_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Option<
         periods.y,
     )?);
     let sign = split.handedness()
-        * if face.orientation() == Orientation::Reversed {
+        * if (face.orientation() == Orientation::Reversed) != swapped {
             -1.0
         } else {
             1.0
@@ -539,6 +838,7 @@ fn loops_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Option<
         }
     }
     Ok(Some(ChartFace {
+        reach: reach_of_surface(&placed),
         knot_lines,
         periods,
         sensed,
@@ -548,6 +848,7 @@ fn loops_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Option<
         loops,
         sign,
         u_ref,
+        swapped,
         scale,
         split,
     }))
@@ -764,6 +1065,10 @@ fn lobes(
 /// is walked and integrated on its surface placed by `rigid`, and each
 /// sample is carried into the world by `magnify`: a point by the factor, an
 /// `n dA` by its square.
+///
+/// A face may further be integrated with its surface and curves moved by
+/// `-origin`, a point of the face (see [`Split::about`]), and each point
+/// carried back by `origin` before the scale.
 #[derive(Clone, Copy)]
 pub(crate) struct Split {
     rigid: ogeom_math::Transform,
@@ -771,6 +1076,7 @@ pub(crate) struct Split {
     /// `-1` where the placement reflects: the placed chart's own normal
     /// then points against the face's.
     handedness: f64,
+    origin: Vector,
 }
 
 impl Split {
@@ -801,7 +1107,31 @@ impl Split {
             rigid,
             magnify,
             handedness,
+            origin: Vector::ZERO,
         })
+    }
+
+    /// The same split, with what is placed by it moved further by
+    /// `-origin`, a point of the rigidly placed face.
+    ///
+    /// A point stands to rounding of its own size, `eps |p|`, and so do the
+    /// differences of points a surface's derivatives are made of: placed a
+    /// hundred thousand from the origin, a face a unit across is sampled to
+    /// a part in `5e10` of its size, and a spline's derivative over a short
+    /// knot span to less. Moved to a point of its own, a pole near the face
+    /// moves exactly (Sterbenz: `a - b` is exact where `b / 2 <= a <= 2 b`),
+    /// so the face is integrated as stated, at its own size.
+    fn about(self, origin: Point) -> Self {
+        Self {
+            origin: origin.to_vector(),
+            ..self
+        }
+    }
+
+    /// What a surface or curve placed by [`Split::rigid`] or
+    /// [`Split::unscaled`] is moved by next.
+    fn shift(&self) -> Option<ogeom_math::Transform> {
+        (self.origin != Vector::ZERO).then(|| ogeom_math::Transform::translation(-self.origin))
     }
 
     /// The face's placement less its scale.
@@ -831,6 +1161,7 @@ impl Split {
 
     /// A point of the rigidly placed face carried into the world.
     pub(crate) fn point(&self, p: Point) -> Point {
+        let p = p + self.origin;
         if self.magnify == 1.0 {
             return p;
         }
@@ -839,10 +1170,19 @@ impl Split {
 
     /// A world point carried back beside the rigidly placed face.
     pub(crate) fn unpoint(&self, p: Point) -> Point {
-        if self.magnify == 1.0 {
-            return p;
-        }
-        Point::from_vector(p.to_vector() * (1.0 / self.magnify))
+        let p = if self.magnify == 1.0 {
+            p
+        } else {
+            Point::from_vector(p.to_vector() * (1.0 / self.magnify))
+        };
+        p - self.origin
+    }
+
+    /// `p - reference`, two points beside the rigidly placed face, carried
+    /// into the world: the world's own difference, without the rounding of
+    /// carrying each point there first.
+    pub(crate) fn arm(&self, p: Point, reference: Point) -> Vector {
+        (p - reference) * self.magnify
     }
 
     /// An `n dA` of the rigidly placed face carried into the world.
@@ -905,6 +1245,7 @@ pub(crate) fn runs_wide_of_an_edge(
                     t0: range.0,
                     t1: range.1,
                     shift: Vector2::new(0.0, 0.0),
+                    swapped: false,
                     ribbon: None,
                 };
                 if let Fit::Beside(ribbon) =
@@ -923,6 +1264,8 @@ pub(crate) fn runs_wide_of_an_edge(
 struct Walked {
     /// The surface, placed as the face is less the placement's scale.
     placed: SurfaceGeometry,
+    /// Whether the chart is read transposed (see [`transposed_chart`]).
+    swapped: bool,
     /// The face's placement taken apart.
     split: Split,
     /// Each loop, with the sign that turns it round its region: `1` where
@@ -955,7 +1298,7 @@ pub(crate) fn material_sides(
     face: &Shape,
     tol: Tolerances,
 ) -> Option<Vec<(Shape, Point2, Vector2)>> {
-    let walked = walked(model, face, false, tol).ok()??;
+    let walked = walked(model, face, false, false, tol).ok()??;
     let lines = knot_lines(&walked.placed);
     let mut out = Vec::new();
     for (segments, region) in &walked.loops {
@@ -1082,6 +1425,9 @@ fn off_breaks(t: f64, breaks: &[f64], length: f64) -> f64 {
 /// edge. With the chart's extent over the wires walked.
 struct Walks {
     placed: SurfaceGeometry,
+    /// The face's surface transposed, unplaced, where its chart is read so
+    /// (see [`transposed_chart`]).
+    transposed: Option<SurfaceGeometry>,
     split: Split,
     /// What the chart repeats over in each direction, or zero.
     period: Vector2,
@@ -1093,13 +1439,79 @@ struct Walks {
     scale: f64,
 }
 
+/// The point of `placed` where `face`'s first edge's pcurve starts, and
+/// that start in the chart, or `None` where it cannot be read.
+fn face_point(
+    model: &Model,
+    face: &Shape,
+    surface: ogeom_topo::SurfaceId,
+    placed: &SurfaceGeometry,
+    tol: Tolerances,
+) -> Option<(Point, Point2)> {
+    let wire = model.ordered_children_of(face).ok()?.into_iter().next()?;
+    let edge = model.ordered_children_of(&wire).ok()?.into_iter().next()?;
+    let data = model.node(&edge)?.data().as_edge()?;
+    let (id, t) = match data.pcurve_for(surface, edge.location())? {
+        EdgeRepr::PCurve { curve, range, .. } => (*curve, range.0),
+        EdgeRepr::Seam { forward, range, .. } => (*forward, range.0),
+        _ => return None,
+    };
+    let at = Point2::ORIGIN
+        + model
+            .geometry()
+            .pcurve(id)?
+            .derivatives_at(t, 0, tol)
+            .ok()?[0];
+    let on = into_domain(placed, at);
+    Some((placed.point_at(on.x, on.y, tol).ok()?, at))
+}
+
+/// The point a face's surface is moved to (see [`Split::about`]): `at`,
+/// the face's own point at `chart`; but on a curve swept along a line, or
+/// a surface offset from one, the swept curve's own point at the same
+/// `u`. The sweep's parameter carries the face's distance along the sweep
+/// exactly and its derivative along the sweep is the direction itself,
+/// where moving the curve's poles the face's distance along rounds each
+/// pole, and so the derivative across, by `eps` times that distance. Moved
+/// to its own point, the curve rounds to its own size, as it stands
+/// unmoved to its distance from the origin.
+pub(crate) fn about_point(
+    placed: &SurfaceGeometry,
+    at: Point,
+    chart: Point2,
+    tol: Tolerances,
+) -> Point {
+    let swept = match placed {
+        SurfaceGeometry::Extrusion(sweep) => Some(sweep),
+        SurfaceGeometry::Offset(offset) => match offset.basis() {
+            SurfaceGeometry::Extrusion(sweep) => Some(sweep),
+            _ => None,
+        },
+        _ => None,
+    };
+    swept
+        .and_then(|sweep| {
+            let u = into_domain(placed, chart).x;
+            sweep.curve().point_at(u, tol).ok()
+        })
+        .unwrap_or(at)
+}
+
 /// [`Walks`] of `face`, or `None` where its surface or placement cannot be
-/// read, or no wire walks.
-fn walks(model: &Model, face: &Shape, strict: bool, tol: Tolerances) -> OgeomResult<Option<Walks>> {
+/// read, or no wire walks. Where `transpose`, a spline chart with many
+/// more knot lines along `u` than along `v` is read transposed, its
+/// pcurves with their coordinates exchanged.
+fn walks(
+    model: &Model,
+    face: &Shape,
+    strict: bool,
+    transpose: bool,
+    tol: Tolerances,
+) -> OgeomResult<Option<Walks>> {
     let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
         return Ok(None);
     };
-    let Some(surface) = model.geometry().surface(data.surface) else {
+    let Some(stored) = model.geometry().surface(data.surface) else {
         return Ok(None);
     };
     // The pcurves are the unplaced surface's, which a rigid placement
@@ -1107,7 +1519,50 @@ fn walks(model: &Model, face: &Shape, strict: bool, tol: Tolerances) -> OgeomRes
     let Some(split) = Split::of(&face.transform(model.datums())?) else {
         return Ok(None);
     };
-    let placed = surface.clone().transformed(split.rigid(), tol)?;
+    let placed = stored.clone().transformed(split.rigid(), tol)?;
+    // Moved to a point of the face's own (see [`Split::about`]).
+    let start = face_point(model, face, data.surface, &placed, tol);
+    let (placed, split) = match start {
+        Some((at, chart)) => {
+            let split = split.about(about_point(&placed, at, chart, tol));
+            match split.shift() {
+                Some(shift) => (placed.transformed(&shift, tol)?, split),
+                None => (placed, split),
+            }
+        }
+        None => (placed, split),
+    };
+    // Transposed once placed and moved, so that a sweep's rows are
+    // written beside the face (see [`transposed_chart`]); unplaced too,
+    // for what is read against the model's own points. Only where the
+    // face's pcurves can be bounded, and stand near enough to zero along
+    // `v` (see [`transposed_stretch`]).
+    let rows = if transpose && start.is_some() && transposes(stored) {
+        chart_box(model, face, data.surface, tol)?
+            .and_then(|(lo, hi, slack)| transposed_stretch(lo, hi, slack, profile_size(stored)))
+    } else {
+        None
+    };
+    // A sweep's patch is written moved back along the sweep by the face's
+    // own `v`, and the face carried forward by as much (see
+    // [`transposed_chart`]); unplaced, it stands where the sweep does.
+    let (from, along) = match (&placed, start) {
+        (SurfaceGeometry::Extrusion(sweep), Some((_, chart))) => {
+            (chart.y, sweep.direction().vector() * chart.y)
+        }
+        _ => (0.0, Vector::ZERO),
+    };
+    let (placed, transposed, split) = match rows.and_then(|rows| {
+        transposed_chart(&placed, rows, from).zip(transposed_chart(stored, rows, 0.0))
+    }) {
+        Some((placed, transposed)) => {
+            let split = split.about(Point::from_vector(split.origin + along));
+            (placed, Some(transposed), split)
+        }
+        None => (placed, None, split),
+    };
+    let swapped = transposed.is_some();
+    let surface = transposed.as_ref().unwrap_or(stored);
     let ((u0, u1), (v0, v1)) = surface.domain();
     let period = Vector2::new(
         if surface.is_periodic_u() {
@@ -1132,7 +1587,7 @@ fn walks(model: &Model, face: &Shape, strict: bool, tol: Tolerances) -> OgeomRes
             &split,
             &wire,
             period,
-            strict,
+            (strict, swapped),
             tol,
         )?);
     }
@@ -1158,6 +1613,7 @@ fn walks(model: &Model, face: &Shape, strict: bool, tol: Tolerances) -> OgeomRes
     }
     Ok(Some(Walks {
         placed,
+        transposed,
         split,
         period,
         periods,
@@ -1268,7 +1724,7 @@ pub(crate) fn wire_wraps(
     else {
         return Ok(Vec::new());
     };
-    let Some(walks) = walks(model, face, false, tol)? else {
+    let Some(walks) = walks(model, face, false, false, tol)? else {
         return Ok(Vec::new());
     };
     let reach = reach_of(walks.scale, tol);
@@ -1295,11 +1751,13 @@ pub(crate) fn wire_wraps(
 
 /// A face's loops in its chart, or `None` where they cannot be had: an
 /// edge without a pcurve on the face, or a loop whose pieces do not meet;
-/// and where `strict`, a pcurve straying from its edge.
+/// and where `strict`, a pcurve straying from its edge. Where `transpose`,
+/// read on a chart transposed as [`walks`] reads it.
 fn walked(
     model: &Model,
     face: &Shape,
     strict: bool,
+    transpose: bool,
     tol: Tolerances,
 ) -> OgeomResult<Option<Walked>> {
     let Some(surface) = model
@@ -1311,16 +1769,19 @@ fn walked(
     };
     let Some(Walks {
         placed,
+        transposed,
         split,
         period,
         periods,
         loops,
         lo,
         scale,
-    }) = walks(model, face, strict, tol)?
+    }) = walks(model, face, strict, transpose, tol)?
     else {
         return Ok(None);
     };
+    let swapped = transposed.is_some();
+    let surface = transposed.as_ref().unwrap_or(surface);
     let Some(loops) = loops.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
@@ -1436,7 +1897,8 @@ fn walked(
         turns.push(stepped);
         windings.push(winding);
     }
-    let flip = if face.orientation() == Orientation::Reversed {
+    // A transposed chart's normal is the surface's turned over.
+    let flip = if (face.orientation() == Orientation::Reversed) != swapped {
         -1.0
     } else {
         1.0
@@ -1452,6 +1914,7 @@ fn walked(
     let loops = loops.into_iter().zip(signs).collect();
     Ok(Some(Walked {
         placed,
+        swapped,
         split,
         loops,
         wholes,
@@ -1763,9 +2226,10 @@ fn walk(
     split: &Split,
     wire: &Shape,
     period: Vector2,
-    strict: bool,
+    (strict, swapped): (bool, bool),
     tol: Tolerances,
 ) -> OgeomResult<Option<Vec<Segment>>> {
+    let flags = (strict, swapped);
     // The periods the chart closes over, whether or not it repeats.
     let ((u0, u1), (v0, v1)) = placed.domain();
     let closure = Vector2::new(
@@ -1781,7 +2245,7 @@ fn walk(
         },
     );
     if closure == period {
-        return walk_folding(model, surface, placed, split, wire, period, strict, tol);
+        return walk_folding(model, surface, placed, split, wire, period, flags, tol);
     }
     // On a chart that closes without repeating, a file may state a piece
     // whole periods off the window, or a seam's far side whole periods
@@ -1791,9 +2255,9 @@ fn walk(
     // window; it is read so where every piece then lies on a stretch the
     // window covers, and as stated otherwise.
     let Some(mut segments) =
-        walk_folding(model, surface, placed, split, wire, closure, strict, tol)?
+        walk_folding(model, surface, placed, split, wire, closure, flags, tol)?
     else {
-        return walk_folding(model, surface, placed, split, wire, period, strict, tol);
+        return walk_folding(model, surface, placed, split, wire, period, flags, tol);
     };
     let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
     for sg in &segments {
@@ -1831,7 +2295,7 @@ fn walk(
     if home {
         return Ok(Some(segments));
     }
-    walk_folding(model, surface, placed, split, wire, period, strict, tol)
+    walk_folding(model, surface, placed, split, wire, period, flags, tol)
 }
 
 /// [`walk`] folding each piece by whole multiples of `period` onto the
@@ -1844,7 +2308,7 @@ fn walk_folding(
     split: &Split,
     wire: &Shape,
     period: Vector2,
-    strict: bool,
+    (strict, swapped): (bool, bool),
     tol: Tolerances,
 ) -> OgeomResult<Option<Vec<Segment>>> {
     let mut edges = model.ordered_children_of(wire)?;
@@ -1894,7 +2358,8 @@ fn walk_folding(
             let Some(curve) = model.geometry().pcurve(id) else {
                 return Ok(None);
             };
-            let start = Point2::ORIGIN + curve.derivatives_at(t0, 0, tol)?[0];
+            let start = curve.derivatives_at(t0, 0, tol)?[0];
+            let start = Point2::ORIGIN + if swapped { swap(start) } else { start };
             let shift = match last {
                 Some(at) => fold(at - start, period),
                 None => Vector2::new(0.0, 0.0),
@@ -1909,6 +2374,7 @@ fn walk_folding(
                         t0,
                         t1,
                         shift,
+                        swapped,
                         ribbon: None,
                     },
                 ));
@@ -1984,9 +2450,12 @@ fn fit_to_edge(
     };
     // The edge's placement may scale against the face's, which rescales a
     // length parameter: its range is carried across with the curve.
-    let curve = stored
+    let mut curve = stored
         .clone()
         .transformed(&split.unscaled(&edge.transform(model.datums())?)?, tol)?;
+    if let Some(shift) = split.shift() {
+        curve = curve.transformed(&shift, tol)?;
+    }
     let (from, to) = (stored.domain(), curve.domain());
     let range = &(
         ogeom_geom::carried(range.0, from, to),
@@ -2002,11 +2471,38 @@ fn fit_to_edge(
         let at = into_domain(placed, at);
         placed.point_at(at.x, at.y, tol)
     };
+    // How far the lifted point at `t` stands from the curve: the nearest
+    // of a sampling, and where that does not put it on the curve, the feet
+    // Newton's method finds from the curve's point the same share of the
+    // way along, either way round. Each is a
+    // point of the curve, so the least bounds the distance from above: a
+    // sampling alone can settle on the far side of a narrow lobe, whose
+    // samples stand nearer the point than the lobe's own between them.
+    let off_at = |t: f64| -> OgeomResult<f64> {
+        let at = lifted(t)?;
+        let share = if segment.t1 == segment.t0 {
+            0.0
+        } else {
+            (t - segment.t0) / (segment.t1 - segment.t0)
+        };
+        let mut off = nearest(&curve, *range, at, tol)?;
+        if off <= tol.confusion() {
+            return Ok(off);
+        }
+        for guess in [
+            range.0 + (range.1 - range.0) * share,
+            range.1 + (range.0 - range.1) * share,
+        ] {
+            let tau = foot_on(&curve, *range, at, guess, tol)?;
+            off = off.min(curve.point_at(tau, tol)?.distance(at));
+        }
+        Ok(off)
+    };
     let mut seen: f64 = 0.0;
     let mut within_stated = true;
     for k in 1..=5 {
         let t = segment.t0 + (segment.t1 - segment.t0) * f64::from(k) / 6.0;
-        let off = nearest(&curve, *range, lifted(t)?, tol)?;
+        let off = off_at(t)?;
         seen = seen.max(off);
         if off > reach {
             within_stated = false;
@@ -2018,7 +2514,7 @@ fn fit_to_edge(
     // than the edge's: the ends ask for a strip but do not refuse one.
     if within_stated {
         for t in [segment.t0, segment.t1] {
-            seen = seen.max(nearest(&curve, *range, lifted(t)?, tol)?);
+            seen = seen.max(off_at(t)?);
         }
     }
     if seen <= tol.confusion() && within_stated {
@@ -2165,6 +2661,61 @@ const DOUBLINGS: u32 = 5;
 /// The most times a panel is halved: down to where a kink inside it costs
 /// a rounding.
 const HALVINGS: u32 = 40;
+
+/// The most samples one integral of a face takes before the face is left
+/// to the mesh. The samples are counted before they are evaluated: the
+/// first reading of all the panels, read off each panel's middle, and
+/// then each inner panel as it is read, so no face spends more. A face
+/// whose inner integrals cross many knot lines of its surface along `u`,
+/// with a boundary crossing as many, takes their square: a band crossing
+/// every span both ways of a patch of 300 by 150 knot lines takes `8e7`,
+/// some twelve seconds, and of 400 by 200, `1.4e8`.
+const WORK: usize = 1 << 28;
+
+/// The samples one integral of a face has taken, against [`WORK`].
+#[derive(Default)]
+struct Work {
+    taken: std::cell::Cell<usize>,
+}
+
+impl Work {
+    /// Takes `samples` more, or refuses where that passes [`WORK`].
+    fn take(&self, samples: usize) -> OgeomResult<()> {
+        let taken = self.taken.get().saturating_add(samples);
+        self.taken.set(taken);
+        if taken > WORK {
+            ogeom_core::ogeom_bail!(
+                NotDone,
+                "a face's integral needing more than {WORK} samples"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+std::thread_local! {
+    static CHART_SAMPLES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` and count the samples the chart integrals it runs on this
+/// thread take, refused ones included: a measure of their work that,
+/// unlike their time, does not move with the machine. Present only with
+/// the `test-hooks` feature.
+#[cfg(feature = "test-hooks")]
+pub fn chart_samples_counted<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CHART_SAMPLES.set(self.0);
+        }
+    }
+    let restore = Restore(CHART_SAMPLES.replace(Some(0)));
+    let out = f();
+    let counted = CHART_SAMPLES.get().unwrap_or_default();
+    drop(restore);
+    (out, counted)
+}
 
 /// What the panels may miss in all, relative to the size of what they
 /// integrate.
@@ -2346,6 +2897,70 @@ impl Proxies {
     }
 }
 
+/// How far a sample's point and its `n` may stand from their exact values
+/// through rounding alone: a bound in length, and in `n`'s own units.
+///
+/// A coordinate is stated to `eps` of its size, and a sum of terms to
+/// `eps` of the terms' sizes: a surface's point carries `eps` of its own
+/// size and of what its evaluation sums beside it (see
+/// [`reach_of_surface`]), and its chart parameters `eps` of theirs, which
+/// moves the point by `eps (|Su| |u| + |Sv| |v|)`. On a face spanning a
+/// hair of a chart whose parameters are of order one, that last is a
+/// sizable share of the face: parameters near `pi` on a ball of radius
+/// ten carry `7e-15`, a part in `1e10` of a face `1e-4` across. A strip's
+/// ruling is the difference of two such points, its `n` that ruling
+/// crossed with the strip's sweep, so the ruling's rounding is all of the
+/// `n`'s that matters however narrow the strip.
+#[derive(Clone, Copy, Default)]
+struct Slack {
+    point: f64,
+    normal: f64,
+}
+
+impl Slack {
+    /// A surface's point `p` at `(u, v)`, with derivatives `du` and `dv`,
+    /// on a surface whose evaluation also sums `reach`.
+    fn of_surface(p: Point, (u, v): (f64, f64), du: Vector, dv: Vector, reach: f64) -> f64 {
+        f64::EPSILON
+            * (p.to_vector().magnitude()
+                + reach
+                + du.magnitude() * u.abs()
+                + dv.magnitude() * v.abs())
+    }
+}
+
+impl Proxies {
+    /// How far the [`PROXIES`] measures at a sample may stand from their
+    /// exact values, its point and `n` standing within `slack`: each
+    /// measure's first-order change, `e` being the point less the
+    /// reference.
+    fn slack(&self, p: Point, n: Vector, slack: Slack) -> Proxy {
+        let mut row = [0.0; PROXIES];
+        let e = p - self.reference;
+        let (dp, dn) = (slack.point, slack.normal);
+        let flux = (e.magnitude() * dn + n.magnitude() * dp) / self.size;
+        match self.measure {
+            Measure::Area => row[..5].copy_from_slice(&[dn, dn, dn, dn, flux]),
+            Measure::Volume => {
+                row[1..5].copy_from_slice(&[dn, dn, dn, flux]);
+                let (q, nq) = (
+                    [e.x.abs(), e.y.abs(), e.z.abs()],
+                    [n.x.abs(), n.y.abs(), n.z.abs()],
+                );
+                for i in 0..3 {
+                    row[5 + i] = (q[i] * q[i] * dn + 2.0 * q[i] * nq[i] * dp) / self.size;
+                    for j in 0..3 {
+                        row[8 + 3 * i + j] = (q[i] * q[i] * q[j] * dn
+                            + (2.0 * q[i] * q[j] + q[i] * q[i]) * nq[i] * dp)
+                            / self.size;
+                    }
+                }
+            }
+        }
+        row
+    }
+}
+
 /// `sum += row * w`, for each measure.
 fn add_scaled(sum: &mut Proxy, row: &Proxy, w: f64) {
     for (s, x) in sum.iter_mut().zip(row) {
@@ -2409,6 +3024,11 @@ struct Panel {
     /// The sum of its samples' magnitudes, which its rounding is in
     /// proportion to.
     magnitude: Proxy,
+    /// How far `along` and `across` may stand off through their samples'
+    /// rounding (see [`Slack`]): each sample's [`Proxies::slack`] times
+    /// the size of its weight in the two estimates; zero in a pass that
+    /// does not read it.
+    slack: Proxy,
 }
 
 /// The seven-point Kronrod rule extending the three-point Gauss rule on
@@ -2453,7 +3073,8 @@ impl ChartFace {
     }
 
     /// The face's integral summed into an accumulator from `fresh`: every
-    /// sample is handed to `contribute` as the surface point, its `n dA`
+    /// sample is handed to `contribute` as the surface point less
+    /// `reference`, in the world, its `n dA`
     /// with the weight's magnitude folded in, and the weight's sign (an area
     /// takes `|n dA|` times that sign, a volume the product). The samples
     /// whose rule takes the integrand to rounding are summed once; every
@@ -2466,7 +3087,7 @@ impl ChartFace {
         reference: Point,
         tol: Tolerances,
         fresh: impl Fn() -> A,
-        contribute: impl Fn(&mut A, Point, Vector, f64),
+        contribute: impl Fn(&mut A, Vector, Vector, f64),
         merge: impl Fn(&mut A, &A),
     ) -> Option<A> {
         self.adapt(measure, reference, tol, fresh, contribute, merge)
@@ -2474,21 +3095,56 @@ impl ChartFace {
             .flatten()
     }
 
-    /// [`ChartFace::integrate`], with a failed evaluation as an error.
+    /// [`ChartFace::integrate`], with a failed evaluation, or one past
+    /// [`WORK`] samples, as an error.
     fn adapt<A: Clone>(
         &self,
         measure: Measure,
         reference: Point,
         tol: Tolerances,
         fresh: impl Fn() -> A,
-        contribute: impl Fn(&mut A, Point, Vector, f64),
+        contribute: impl Fn(&mut A, Vector, Vector, f64),
         merge: impl Fn(&mut A, &A),
     ) -> OgeomResult<Option<A>> {
+        let work = Work::default();
+        let sum = self.adapt_with(measure, reference, tol, fresh, contribute, merge, &work);
+        #[cfg(feature = "test-hooks")]
+        CHART_SAMPLES.with(|counted| {
+            if let Some(so_far) = counted.get() {
+                counted.set(Some(so_far + work.taken.get()));
+            }
+        });
+        sum
+    }
+
+    /// [`ChartFace::adapt`], its samples taken from `work`.
+    ///
+    /// The estimates are first read as they come. Only where they stall
+    /// are the panels taken then read again with each estimate less what
+    /// its samples' rounding may leave in it (see [`Slack`]), which costs a
+    /// sum of its own at every sample, and refined on from there.
+    #[allow(clippy::too_many_arguments)]
+    fn adapt_with<A: Clone>(
+        &self,
+        measure: Measure,
+        reference: Point,
+        tol: Tolerances,
+        fresh: impl Fn() -> A,
+        contribute: impl Fn(&mut A, Vector, Vector, f64),
+        merge: impl Fn(&mut A, &A),
+        work: &Work,
+    ) -> OgeomResult<Option<A>> {
+        let mut less_rounding = false;
         // The face is integrated where its surface stands less the
         // placement's scale, and each sample carried into the world.
         let reference = self.split.unpoint(reference);
         let contribute = |sum: &mut A, p: Point, n_da: Vector, sign: f64| {
-            contribute(sum, self.split.point(p), self.split.area(n_da), sign);
+            contribute(
+                sum,
+                self.split.arm(p, reference),
+                self.split.area(n_da),
+                sign,
+            );
         };
         let analytic = self.analytic();
         let exact_inner = self.exact_inner(measure);
@@ -2558,9 +3214,15 @@ impl ChartFace {
                         for (t, wt) in rule(order, pair[0], pair[1]) {
                             let (at, d) = segment.at(t, tol)?;
                             let outer = region * wt * d.y;
-                            self.inner(at, 0, false, false, tol, &mut |p, n, wg, _| {
-                                keep(&mut proxies, (p, n, outer * wg));
-                            })?;
+                            self.inner(
+                                at,
+                                0,
+                                (false, false, false),
+                                (work, tol),
+                                &mut |p, n, wg, _, _| {
+                                    keep(&mut proxies, (p, n, outer * wg));
+                                },
+                            )?;
                         }
                         continue;
                     }
@@ -2597,10 +3259,9 @@ impl ChartFace {
                     self.inner(
                         start + step * t,
                         0,
-                        false,
-                        false,
-                        tol,
-                        &mut |p, n, wg, _| {
+                        (false, false, false),
+                        (work, tol),
+                        &mut |p, n, wg, _, _| {
                             keep(&mut proxies, (p, n, outer * wg));
                         },
                     )?;
@@ -2616,23 +3277,44 @@ impl ChartFace {
         }
         // Each panel's samples are summed on their own, and the sums of the
         // panels taken added to the face's at the end.
-        let evaluate = |proxies: &mut Proxies, key: (usize, f64, f64), fineness| {
-            let mut sums = fresh();
-            let panel = self.panel(
-                &pieces[key.0],
-                key,
-                fineness,
-                exact_inner,
-                grade,
-                proxies,
-                &mut |p, n, w| contribute(&mut sums, p, n * w.abs(), w.signum()),
-                tol,
-            )?;
-            OgeomResult::Ok((panel, sums))
-        };
+        let evaluate =
+            |proxies: &mut Proxies, key: (usize, f64, f64), fineness, less_rounding: bool| {
+                let mut sums = fresh();
+                let panel = self.panel(
+                    &pieces[key.0],
+                    key,
+                    fineness,
+                    (exact_inner, grade, less_rounding),
+                    proxies,
+                    &mut |p, n, w| contribute(&mut sums, p, n * w.abs(), w.signum()),
+                    (work, tol),
+                )?;
+                OgeomResult::Ok((panel, sums))
+            };
+        // What the panels' first reading takes, read off each panel's
+        // middle: a face past [`WORK`] samples is left to the mesh before
+        // any of it is read.
+        let mut first = 0_usize;
+        for &(piece, a, b) in &panels {
+            let (at, samples) = match pieces[piece] {
+                // Twenty-one nodes along, ten of them reading the inner
+                // Kronrod rule as well.
+                Piece::Boundary { segment, .. } => (segment.at(f64::midpoint(a, b), tol)?.0, 320),
+                Piece::Bridge { start, step, .. } => (start + step * 0.5, 210),
+                Piece::Strip { .. } => {
+                    first += 21;
+                    continue;
+                }
+            };
+            let cuts = self.inner_cuts(into_domain(&self.surface, at), 0)?;
+            first = first.saturating_add(samples * cuts.len().saturating_sub(1));
+        }
+        if first > WORK {
+            return Ok(None);
+        }
         let mut panels = panels
             .into_iter()
-            .map(|key| evaluate(&mut proxies, key, (0, 0)))
+            .map(|key| evaluate(&mut proxies, key, (0, 0), false))
             .collect::<OgeomResult<Vec<_>>>()?;
         // The moments are weighed against the volume by the face's reach
         // from the reference, as the first panels found it: once for the
@@ -2658,6 +3340,17 @@ impl ChartFace {
                 add_scaled(&mut magnitude, &panel.magnitude, 1.0);
                 add_scaled(&mut miss, &panel.along, 1.0);
                 add_scaled(&mut miss, &panel.across, 1.0);
+                add_scaled(&mut miss, &panel.slack, -1.0);
+            }
+            // What the estimates miss past what their samples' rounding
+            // alone may leave in them (see [`Slack`]), summed over the
+            // panels before the slack is taken off: one panel's miss may
+            // so stand under another's unused slack. Taken off panel by
+            // panel, faces this settles at deflection zero, whose
+            // rounding the slack bounds only summed, stall again and are
+            // left to the mesh.
+            for x in &mut miss {
+                *x = x.max(0.0);
             }
             let size: f64 = weigh(total).iter().map(|x| x.abs()).sum();
             // Below what the sums' own rounding may leave, no estimate
@@ -2677,35 +3370,73 @@ impl ChartFace {
             // Each refinement costs a panel's worth: a cancelled watch is
             // honoured between them, and the caller's own checkpoint then
             // reports it.
-            if ogeom_core::progress::checkpoint().is_err() || budget < 2 {
+            if ogeom_core::progress::checkpoint().is_err() {
                 return Ok(None);
             }
-            budget -= 2;
             // The panel that misses most on the measure missed most, refined
-            // along or across, whichever it misses more by.
-            let Some(at) = (0..panels.len()).max_by(|&i, &j| {
-                let miss =
-                    |k: usize| panels[k].0.along[measure_at] + panels[k].0.across[measure_at];
-                miss(i).total_cmp(&miss(j))
-            }) else {
-                return Ok(None);
+            // along or across, whichever it misses more by, while the budget
+            // and the panel's own limits allow.
+            let refine = (0..panels.len())
+                .max_by(|&i, &j| {
+                    let miss = |k: usize| {
+                        let panel = &panels[k].0;
+                        panel.along[measure_at] + panel.across[measure_at] - panel.slack[measure_at]
+                    };
+                    miss(i).total_cmp(&miss(j))
+                })
+                .filter(|_| budget >= 2)
+                .map(|at| {
+                    let panel = &panels[at].0;
+                    (at, panel.across[measure_at] > panel.along[measure_at])
+                })
+                .filter(|&(at, across)| {
+                    let panel = &panels[at].0;
+                    if across {
+                        panel.level < DOUBLINGS
+                    } else {
+                        panel.depth < HALVINGS
+                            && !matches!(pieces[panel.piece], Piece::Bridge { .. })
+                    }
+                });
+            // Stalled: the panels taken are read again less their rounding,
+            // once, and refined on with what budget is left.
+            let Some((at, across)) = refine else {
+                if less_rounding {
+                    return Ok(None);
+                }
+                less_rounding = true;
+                for slot in &mut panels {
+                    let panel = &slot.0;
+                    let key = (panel.piece, panel.a, panel.b);
+                    *slot = evaluate(&mut proxies, key, (panel.depth, panel.level), true)?;
+                }
+                continue;
             };
+            budget -= 2;
             let panel = &panels[at].0;
-            let key = (panel.piece, panel.a, panel.b);
+            let (piece, a, b) = (panel.piece, panel.a, panel.b);
             let (depth, level) = (panel.depth, panel.level);
-            if panel.across[measure_at] > panel.along[measure_at] {
-                if level >= DOUBLINGS {
-                    return Ok(None);
-                }
-                panels[at] = evaluate(&mut proxies, key, (depth, level + 1))?;
+            if across {
+                panels[at] = evaluate(
+                    &mut proxies,
+                    (piece, a, b),
+                    (depth, level + 1),
+                    less_rounding,
+                )?;
             } else {
-                if depth >= HALVINGS || matches!(pieces[key.0], Piece::Bridge { .. }) {
-                    return Ok(None);
-                }
-                let (piece, a, b) = key;
                 let middle = f64::midpoint(a, b);
-                let first = evaluate(&mut proxies, (piece, a, middle), (depth + 1, level))?;
-                let second = evaluate(&mut proxies, (piece, middle, b), (depth + 1, level))?;
+                let first = evaluate(
+                    &mut proxies,
+                    (piece, a, middle),
+                    (depth + 1, level),
+                    less_rounding,
+                )?;
+                let second = evaluate(
+                    &mut proxies,
+                    (piece, middle, b),
+                    (depth + 1, level),
+                    less_rounding,
+                )?;
                 panels[at] = first;
                 panels.insert(at + 1, second);
             }
@@ -2719,20 +3450,19 @@ impl ChartFace {
     /// The panel of `piece` from `a` to `b`, halved `depth` times from the
     /// piece's own panel and with its inner panels halved `level` times:
     /// its samples handed to `sink` weighted as the panel takes them, and
-    /// its estimates (see [`Panel`]).
+    /// its estimates (see [`Panel`]), their rounding with `rounding` only.
     #[allow(clippy::too_many_arguments)]
     fn panel(
         &self,
         piece: &Piece<'_>,
         (at, a, b): (usize, f64, f64),
         (depth, level): (u32, u32),
-        exact_inner: bool,
-        grade: bool,
+        (exact_inner, grade, rounding): (bool, bool, bool),
         proxies: &mut Proxies,
         sink: &mut dyn FnMut(Point, Vector, f64),
-        tol: Tolerances,
+        (work, tol): (&Work, Tolerances),
     ) -> OgeomResult<Panel> {
-        let [mut value, mut along, mut across, mut magnitude] = [[0.0; PROXIES]; 4];
+        let [mut value, mut along, mut across, mut magnitude, mut slack] = [[0.0; PROXIES]; 5];
         // What one node along the panel adds, from its inner sums under the
         // Gauss rule across and the Kronrod rule, weighted by the Kronrod
         // and Gauss weights along.
@@ -2755,6 +3485,8 @@ impl ChartFace {
                 // sliver of the face's own integral, and its Kronrod rule
                 // takes it far closer than the face is asked to agree.
                 for (t, wk, wg) in kronrod_7(a, b) {
+                    // The three points along its ruling.
+                    work.take(3)?;
                     let mut gauss = [0.0; PROXIES];
                     self.strip(
                         segment,
@@ -2762,11 +3494,21 @@ impl ChartFace {
                         lobes,
                         t,
                         region * wk,
+                        rounding,
                         tol,
-                        &mut |(p, n, w)| {
+                        &mut |(p, n, w), off| {
                             let row = proxies.at(p, n);
                             add_scaled(&mut gauss, &row, w);
                             add_magnitude(&mut magnitude, &row, w);
+                            // Its share of `along`, the one estimate a
+                            // strip makes.
+                            if rounding {
+                                add_scaled(
+                                    &mut slack,
+                                    &proxies.slack(p, n, off),
+                                    (w * (1.0 - wg / wk)).abs(),
+                                );
+                            }
                             sink(p, n, w);
                         },
                     )?;
@@ -2785,19 +3527,39 @@ impl ChartFace {
                     let read = !exact_inner && wg != 0.0;
                     let mut gauss = [0.0; PROXIES];
                     let mut kronrod = [0.0; PROXIES];
-                    self.inner(at, level, grade, read, tol, &mut |p, n, ig, ik| {
-                        let row = proxies.at(p, n);
-                        add_scaled(&mut gauss, &row, ig);
-                        let mut taken = wk * ig;
-                        if read {
-                            add_scaled(&mut kronrod, &row, ik);
-                            taken += wg * (ik - ig);
-                        }
-                        if taken != 0.0 {
-                            add_magnitude(&mut magnitude, &row, outer * taken);
-                            sink(p, n, outer * taken);
-                        }
-                    })?;
+                    self.inner(
+                        at,
+                        level,
+                        (grade, read, rounding),
+                        (work, tol),
+                        &mut |p, n, ig, ik, off| {
+                            let row = proxies.at(p, n);
+                            add_scaled(&mut gauss, &row, ig);
+                            if rounding {
+                                // Its shares of `along` and of `across`.
+                                let share = (wk - wg).abs() * ig.abs()
+                                    + if read {
+                                        wg.abs() * (ik - ig).abs()
+                                    } else {
+                                        0.0
+                                    };
+                                add_scaled(
+                                    &mut slack,
+                                    &proxies.slack(p, n, off),
+                                    outer.abs() * share,
+                                );
+                            }
+                            let mut taken = wk * ig;
+                            if read {
+                                add_scaled(&mut kronrod, &row, ik);
+                                taken += wg * (ik - ig);
+                            }
+                            if taken != 0.0 {
+                                add_magnitude(&mut magnitude, &row, outer * taken);
+                                sink(p, n, outer * taken);
+                            }
+                        },
+                    )?;
                     node(
                         &gauss,
                         if read { &kronrod } else { &gauss },
@@ -2818,13 +3580,21 @@ impl ChartFace {
                     self.inner(
                         start + step * t,
                         level,
-                        grade,
-                        true,
-                        tol,
-                        &mut |p, n, ig, ik| {
+                        (grade, true, rounding),
+                        (work, tol),
+                        &mut |p, n, ig, ik, off| {
                             let row = proxies.at(p, n);
                             add_scaled(&mut gauss, &row, ig);
                             add_scaled(&mut kronrod, &row, ik);
+                            // Its share of `across`, the one estimate a
+                            // bridge makes.
+                            if rounding {
+                                add_scaled(
+                                    &mut slack,
+                                    &proxies.slack(p, n, off),
+                                    (outer * (ik - ig)).abs(),
+                                );
+                            }
                             add_magnitude(&mut magnitude, &row, outer * ik);
                             sink(p, n, outer * ik);
                         },
@@ -2846,6 +3616,7 @@ impl ChartFace {
             along,
             across,
             magnitude,
+            slack,
         })
     }
 
@@ -2883,7 +3654,9 @@ impl ChartFace {
     /// `outer`: the boundary weight at `t`, signed as the walk runs. The
     /// face's boundary runs the lifted pcurve one way; the strip, to close
     /// on it, runs it the other, so its `n dA` is `-sign` times the
-    /// ruling's sweep along the walk crossed with the ruling.
+    /// ruling's sweep along the walk crossed with the ruling. Where
+    /// `rounding` asks for it, each sample comes with its rounding (see
+    /// [`Slack`]); zero otherwise.
     #[allow(clippy::too_many_arguments)]
     fn strip(
         &self,
@@ -2892,12 +3665,18 @@ impl ChartFace {
         lobes: &[(f64, bool)],
         t: f64,
         outer: f64,
+        rounding: bool,
         tol: Tolerances,
-        sink: &mut dyn FnMut(Sample),
+        sink: &mut dyn FnMut(Sample, Slack),
     ) -> OgeomResult<()> {
         let (at, d) = segment.at(t, tol)?;
         let at = into_domain(&self.surface, at);
         let (point, du, dv) = self.surface.point_d1_at(at.x, at.y, tol)?;
+        let off_point = if rounding {
+            Slack::of_surface(point, (at.x, at.y), du, dv, self.reach)
+        } else {
+            0.0
+        };
         let moving = du * d.x + dv * d.y;
         let share = if segment.t1 == segment.t0 {
             0.0
@@ -2907,6 +3686,16 @@ impl ChartFace {
         let guess = ribbon.guess(share);
         let (target, tangent, rate, _) = ribbon.nearest(point, moving, guess, tol)?;
         let across = target - point;
+        // The foot stands to its own size and to its parameter's rounding,
+        // which is no more than the range's ends'.
+        let off_across = if rounding {
+            off_point
+                + f64::EPSILON
+                    * (target.to_vector().magnitude()
+                        + tangent.magnitude() * ribbon.range.0.abs().max(ribbon.range.1.abs()))
+        } else {
+            0.0
+        };
         let ahead = (segment.t1 - segment.t0).signum();
         let over = lobes
             .iter()
@@ -2915,13 +3704,17 @@ impl ChartFace {
         for (s, ws) in rule(3, 0.0, 1.0) {
             let sweep = moving * (1.0 - s) + tangent * (rate * s);
             let (n, w) = (sweep.cross(across), -self.sign * outer * ws);
+            let off = Slack {
+                point: off_point + off_across * s,
+                normal: sweep.magnitude() * off_across,
+            };
             // The weight's sign is the area's (see [`Ribbon::lobes`]); the
             // product `n w`, which a volume takes, is the strip's own
             // either way.
             if (w < 0.0) == over {
-                sink((point + across * s, n, w));
+                sink((point + across * s, n, w), off);
             } else {
-                sink((point + across * s, -n, -w));
+                sink((point + across * s, -n, -w), off);
             }
         }
         Ok(())
@@ -3048,29 +3841,16 @@ impl ChartFace {
             .map(|(&n, _)| n))
     }
 
-    /// The inner integral from `u_ref` to the boundary point `at`, along
-    /// `u` at its `v`, on panels no wider than a quarter turn and cut at
-    /// the surface's knots, each halved `level` times. Each sample is handed
-    /// to `sink` with its weights under the ten-point Gauss rule (zero at
-    /// a node the Kronrod rule adds) and, where `kronrod` asks for them,
-    /// the twenty-one-point Kronrod rule. Where `grade` asks for it, a
-    /// panel across which `|n|` dips is graded towards the dip (see
-    /// [`fold_in`]), both rules then taken on the graded panels.
-    fn inner(
-        &self,
-        at: Point2,
-        level: u32,
-        grade: bool,
-        kronrod: bool,
-        tol: Tolerances,
-        sink: &mut dyn FnMut(Point, Vector, f64, f64),
-    ) -> OgeomResult<()> {
-        let at = into_domain(&self.surface, at);
+    /// Where the inner integral from `u_ref` to `at`, a point in the
+    /// surface's domain, is cut, in order: into panels no wider than a
+    /// quarter turn, each halved `level` times, and at the surface's knot
+    /// lines. Empty where the integral is empty.
+    fn inner_cuts(&self, at: Point2, level: u32) -> OgeomResult<Vec<f64>> {
         let (ua, ub) = (self.u_ref, at.x);
         if ua == ub {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let pieces = if matches!(self.surface, SurfaceGeometry::Plane(_)) {
+        let pieces = if self.swapped || matches!(self.surface, SurfaceGeometry::Plane(_)) {
             1
         } else {
             quarter_turns(ub - ua, self.periods.x)?
@@ -3085,25 +3865,61 @@ impl ChartFace {
             cuts.reverse();
         }
         cuts.dedup();
+        Ok(cuts)
+    }
+
+    /// The inner integral from `u_ref` to the boundary point `at`, along
+    /// `u` at its `v`, on the panels [`ChartFace::inner_cuts`] cuts it
+    /// into. Each sample is handed to `sink` with its weights under the
+    /// ten-point Gauss rule (zero at a node the Kronrod rule adds) and,
+    /// where `kronrod` asks for them, the twenty-one-point Kronrod rule.
+    /// Where `grade` asks for it, a panel across which `|n|` dips is graded
+    /// towards the dip (see [`fold_in`]), both rules then taken on the
+    /// graded panels. Where `rounding` asks for it, each sample comes with
+    /// its rounding (see [`Slack`]); zero otherwise. The samples are taken
+    /// from `work` before they are read.
+    fn inner(
+        &self,
+        at: Point2,
+        level: u32,
+        (grade, kronrod, rounding): (bool, bool, bool),
+        (work, tol): (&Work, Tolerances),
+        sink: &mut dyn FnMut(Point, Vector, f64, f64, Slack),
+    ) -> OgeomResult<()> {
+        let at = into_domain(&self.surface, at);
+        let cuts = self.inner_cuts(at, level)?;
+        if cuts.is_empty() {
+            return Ok(());
+        }
+        let nodes = if kronrod { 21 } else { 10 };
+        work.take((cuts.len() - 1) * nodes)?;
         let isoline = Isoline::of(&self.surface, at.y, tol);
-        let point = |u: f64| -> OgeomResult<(Point, Vector)> {
+        let point = |u: f64| -> OgeomResult<(Point, Vector, Slack)> {
             let (p, du, dv) = match isoline.as_ref().and_then(|line| line.at(u, tol)) {
                 Some(found) => found,
                 None => self.surface.point_d1_at(u, at.y, tol)?,
             };
-            Ok((p, du.cross(dv) * self.sign))
+            let off = Slack {
+                point: if rounding {
+                    Slack::of_surface(p, (u, at.y), du, dv, self.reach)
+                } else {
+                    0.0
+                },
+                normal: 0.0,
+            };
+            Ok((p, du.cross(dv) * self.sign, off))
         };
         // The Kronrod nodes of a panel whose Gauss nodes were taken.
         let rest = |rule: &[(f64, f64, f64); 21],
-                    sink: &mut dyn FnMut(Point, Vector, f64, f64)|
+                    sink: &mut dyn FnMut(Point, Vector, f64, f64, Slack)|
          -> OgeomResult<()> {
             for &(u, wk, _) in &rule[10..] {
-                let (p, n) = point(u)?;
-                sink(p, n, 0.0, wk);
+                let (p, n, off) = point(u)?;
+                sink(p, n, 0.0, wk, off);
             }
             Ok(())
         };
-        let mut found = [(Point::ORIGIN, Vector::ZERO); 10];
+        let mut found = [(Point::ORIGIN, Vector::ZERO, Slack::default()); 10];
         for pair in cuts.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let rule = gauss_kronrod_21_rule(a, b);
@@ -3118,12 +3934,12 @@ impl ChartFace {
                 let (least, most) =
                     found
                         .iter()
-                        .fold((f64::INFINITY, 0.0_f64), |(l, m), (_, n)| {
+                        .fold((f64::INFINITY, 0.0_f64), |(l, m), (_, n, _)| {
                             let q = n.dot(*n);
                             (l.min(q), m.max(q))
                         });
                 if least < 0.25 * most {
-                    fold_in(&found.map(|(_, n)| n))
+                    fold_in(&found.map(|(_, n, _)| n))
                 } else {
                     None
                 }
@@ -3132,11 +3948,13 @@ impl ChartFace {
             };
             if let Some((x, levels)) = fold {
                 let fold = f64::midpoint(a, b) + (b - a) * 0.5 * x;
-                for (from, to) in graded(a, fold, b, levels) {
+                let graded = graded(a, fold, b, levels);
+                work.take(graded.len() * nodes)?;
+                for (from, to) in graded {
                     let rule = gauss_kronrod_21_rule(from, to);
                     for &(u, wk, wg) in &rule[..10] {
-                        let (p, n) = point(u)?;
-                        sink(p, n, wg, wk);
+                        let (p, n, off) = point(u)?;
+                        sink(p, n, wg, wk, off);
                     }
                     if kronrod {
                         rest(&rule, sink)?;
@@ -3144,8 +3962,8 @@ impl ChartFace {
                 }
                 continue;
             }
-            for (&(_, wk, wg), &(p, n)) in rule[..10].iter().zip(&found) {
-                sink(p, n, wg, wk);
+            for (&(_, wk, wg), &(p, n, off)) in rule[..10].iter().zip(&found) {
+                sink(p, n, wg, wk, off);
             }
             if kronrod {
                 rest(&rule, sink)?;
