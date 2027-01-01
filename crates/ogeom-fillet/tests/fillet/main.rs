@@ -125,6 +125,7 @@ mod tangent_chain;
 mod tangent_seat;
 mod tee_crease;
 mod tiny_parts;
+mod trimmed_surfaces;
 mod two_cylinders;
 mod variable;
 mod variants;

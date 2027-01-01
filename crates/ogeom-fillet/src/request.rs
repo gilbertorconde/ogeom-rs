@@ -257,6 +257,10 @@ impl BlendRequest {
     /// | one chain of a round law | a round whose radius follows the law along the whole chain |
     /// | one chain of distance laws | a round whose two distances follow their laws along the chain |
     ///
+    /// A face standing on a trimmed surface is read on the surface under the
+    /// trim. Where the request builds, each surface so read is left without
+    /// its trim in `model`: the same points under the same parameters.
+    ///
     /// A request with no edges is read by the kind of its first builder
     /// call (rounds where there is none) and is refused as that kind with
     /// no edge.
@@ -274,6 +278,11 @@ impl BlendRequest {
     /// anything but rounds of one radius, distance laws under overflow
     /// options.
     pub fn build(&self, model: &mut Model, solid: &Shape, tol: Tolerances) -> OgeomResult<Built> {
+        if let Some(mut bare) = crate::trims::taken_off(model, solid)? {
+            let built = self.build(&mut bare, solid, tol)?;
+            *model = bare;
+            return Ok(built);
+        }
         // The routes a build tries run many booleans on the one solid, and
         // a route tried after another asks many of its sections again.
         // A route that met the cancel may give way to one that asks no
@@ -550,6 +559,13 @@ impl BlendRequest {
         solid: &Shape,
         tol: Tolerances,
     ) -> Result<Built, BlendRefusal> {
+        if let Some(mut bare) =
+            crate::trims::taken_off(model, solid).map_err(BlendRefusal::whole)?
+        {
+            let built = self.build_checked(&mut bare, solid, tol)?;
+            *model = bare;
+            return Ok(built);
+        }
         let built = ogeom_bool::sharing_sections(|| {
             let edges = self.asked_edges();
             let refusal = match crate::engine::aside_after(solid, &edges, || {
@@ -643,6 +659,11 @@ impl BlendRequest {
         solid: &Shape,
         tol: Tolerances,
     ) -> OgeomResult<(Built, Vec<BlendRefusal>)> {
+        if let Some(mut bare) = crate::trims::taken_off(model, solid)? {
+            let built = self.build_partial(&mut bare, solid, tol)?;
+            *model = bare;
+            return Ok(built);
+        }
         let edges = self.asked_edges();
         let partial = crate::engine::aside_after(solid, &edges, || {
             self.build_partial_each(model, solid, tol)
@@ -764,6 +785,8 @@ impl BlendRequest {
         up_to: f64,
         tol: Tolerances,
     ) -> OgeomResult<BlendLimit> {
+        let bare = crate::trims::taken_off(model, solid)?;
+        let model = bare.as_ref().unwrap_or(model);
         self.reading(vary, |sizing, unit| {
             let aside_seat = || {
                 Ok(self
@@ -825,6 +848,8 @@ impl BlendRequest {
         up_to: f64,
         tol: Tolerances,
     ) -> OgeomResult<Option<f64>> {
+        let bare = crate::trims::taken_off(model, solid)?;
+        let model = bare.as_ref().unwrap_or(model);
         let refused = match self.reading(vary, |sizing, unit| {
             Ok(per(
                 crate::limit::seat_of(model, solid, sizing, up_to * unit, tol)?,
@@ -886,6 +911,8 @@ impl BlendRequest {
         up_to: f64,
         tol: Tolerances,
     ) -> OgeomResult<Option<f64>> {
+        let bare = crate::trims::taken_off(model, solid)?;
+        let model = bare.as_ref().unwrap_or(model);
         crate::engine::sharing_aside(model, solid, || {
             self.seat_shared(model, solid, vary, up_to, tol)
         })

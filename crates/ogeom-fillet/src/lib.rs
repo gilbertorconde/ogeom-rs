@@ -48,6 +48,7 @@ pub mod sheet;
 mod sheet_curved;
 mod support;
 mod tangent_chain;
+mod trims;
 mod turned_pole;
 mod wrap;
 

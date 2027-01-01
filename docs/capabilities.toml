@@ -1355,6 +1355,8 @@ A solid that comes in failing its check on a face, or on what bounds \
 one, is rounded elsewhere and keeps that finding; what a round makes or \
 worsens is refused, and so is a boundary that crosses itself, faces \
 inward or stands open. \
+Through `BlendRequest`, a face standing on a trimmed surface is read on the \
+surface under the trim, the solid left on it; a trim bounding a face with no wires is kept. \
 Where a convex and a concave round consume their shared triangular face \
 beside a sharp concave edge, a common planar end can trim both strips \
 and their signed corner. Both outer contacts must survive and the plane \
