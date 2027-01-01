@@ -1329,6 +1329,10 @@ impl Model {
     /// forgotten first. Keeping walks every node below the shape once, so it
     /// pays for a read that costs more than that walk.
     ///
+    /// A read made while the active [`Watch`](ogeom_core::progress::Watch)
+    /// was being cancelled is handed back and not kept: a step that meets
+    /// the cancel may end its part early and still answer.
+    ///
     /// # Errors
     ///
     /// As `read` reports.
@@ -1352,7 +1356,7 @@ impl Model {
         }
         let (found, keep) = read()?;
         let found = std::sync::Arc::new(found);
-        if keep && self.node(shape).is_some() {
+        if keep && ogeom_core::progress::checkpoint().is_ok() && self.node(shape).is_some() {
             let below = match reads.below(shape, edits) {
                 Some(below) => below,
                 None => std::sync::Arc::new(self.indices_below_kept(shape, &reads.sets(edits))),
@@ -3120,6 +3124,19 @@ mod tests {
         model.widen(&vertex, Tolerance::new(0.5).unwrap()).unwrap();
         let again: Vec<bool> = (0..20).map(|i| i == 7).collect();
         assert_eq!(read(&model), again);
+    }
+
+    /// A read made under a cancelled watch is not handed out again; the one
+    /// made after it is.
+    #[test]
+    fn a_read_made_while_cancelled_is_not_kept() {
+        let mut model = Model::new();
+        let face = square(&mut model);
+        let watch = ogeom_core::progress::Watch::new();
+        watch.canceller().cancel();
+        assert!(ogeom_core::progress::watched(&watch, || kept_walk(&model, &face)).2);
+        assert!(kept_walk(&model, &face).2);
+        assert!(!kept_walk(&model, &face).2);
     }
 
     /// Keeping what is read of a face leaves the model written as it was.

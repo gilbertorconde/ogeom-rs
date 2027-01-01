@@ -799,6 +799,57 @@ pub fn classify_in_solid_exact_banded(
     SolidBoundary::of_kept(model, solid, ring_chord, false, tol)?.holds(model, point, tol)
 }
 
+/// What is drawn of a face the first time it is asked for, and kept: an
+/// answer, or the refusal that drawing it met.
+///
+/// A prepared boundary is kept in its model, past the operation that first
+/// asked it, so what was drawn while that operation was being cancelled is
+/// not kept: the next to ask draws it. Two that ask at once draw it once.
+#[derive(Debug)]
+struct Drawn<T> {
+    kept: std::sync::OnceLock<OgeomResult<T>>,
+    drawing: std::sync::Mutex<()>,
+}
+
+impl<T> Default for Drawn<T> {
+    fn default() -> Self {
+        Self {
+            kept: std::sync::OnceLock::new(),
+            drawing: std::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl<T> Drawn<T> {
+    /// What is kept, or what `draw` gives, kept unless the active watch is
+    /// cancelled by the time it is drawn.
+    ///
+    /// # Errors
+    ///
+    /// As `draw` reports, and
+    /// [`OgeomError::Cancelled`](ogeom_core::OgeomError::Cancelled) where
+    /// the watch was cancelled while it drew.
+    fn get_or_draw(&self, draw: impl FnOnce() -> OgeomResult<T>) -> OgeomResult<&T> {
+        let kept = if let Some(kept) = self.kept.get() {
+            kept
+        } else {
+            let _drawing = self
+                .drawing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Another thread may have drawn it while this one waited.
+            if let Some(kept) = self.kept.get() {
+                kept
+            } else {
+                let drawn = draw();
+                ogeom_core::progress::checkpoint()?;
+                self.kept.get_or_init(|| drawn)
+            }
+        };
+        kept.as_ref().map_err(Clone::clone)
+    }
+}
+
 /// One face of a prepared boundary, with everything about it that does not
 /// depend on the point being classified.
 #[derive(Debug)]
@@ -813,10 +864,10 @@ struct PreparedFace {
     /// the first time a point or a ray comes near the face: a boolean asks
     /// about a few faces of a large solid, and drawing every face's rings
     /// up front cost more than all its questions.
-    rings: std::sync::OnceLock<OgeomResult<Rings>>,
+    rings: Drawn<Rings>,
     /// The rings drawn ten times finer, for a ray that meets the face
     /// near its trim (see [`PreparedFace::fine_rings`]).
-    fine_rings: std::sync::OnceLock<OgeomResult<Rings>>,
+    fine_rings: Drawn<Rings>,
     /// The face's surface in the model's store, under which rays cast
     /// against it are kept.
     surface: ogeom_topo::SurfaceId,
@@ -843,7 +894,7 @@ struct PreparedFace {
     /// space and in the chart, in triangle order: drawn the first time a
     /// point off every face asks for a face's point near it. Empty where
     /// the face draws nothing or its mesh holds no parameters.
-    middles: std::sync::OnceLock<(Deflection, Tolerances, Vec<Middle>)>,
+    middles: Drawn<(Deflection, Tolerances, Vec<Middle>)>,
 }
 
 /// A triangle's middle, in space and in the face's chart.
@@ -878,7 +929,7 @@ struct Hole {
     /// A chart box holding every point its ring can have.
     low: Point2,
     high: Point2,
-    ring: std::sync::OnceLock<OgeomResult<Option<Vec<Point2>>>>,
+    ring: Drawn<Option<Vec<Point2>>>,
 }
 
 impl Hole {
@@ -889,14 +940,12 @@ impl Hole {
         deflection: Deflection,
         tol: Tolerances,
     ) -> OgeomResult<Option<&[Point2]>> {
-        match self.ring.get_or_init(|| {
+        let ring = self.ring.get_or_draw(|| {
             under_raised_ceiling(deflection, |d| {
                 open_chart_ring_held(model, face, &self.wire, false, d, tol)
             })
-        }) {
-            Ok(ring) => Ok(ring.as_deref()),
-            Err(e) => Err(e.clone()),
-        }
+        })?;
+        Ok(ring.as_deref())
     }
 
     /// How far `p` stands from the box, nothing inside it.
@@ -996,7 +1045,7 @@ impl Rings {
                 wire: wire.clone(),
                 low,
                 high,
-                ring: std::sync::OnceLock::new(),
+                ring: Drawn::default(),
             });
         }
         Ok(Rings::Open { outer, holes })
@@ -1216,13 +1265,18 @@ impl PreparedFace {
     /// boundary asks at one deflection and tolerance, the ones its rings
     /// are drawn to; the first asked are the ones kept. Only the middles
     /// are kept, not the mesh.
-    fn middles(&self, model: &Model, deflection: Deflection, tol: Tolerances) -> &[Middle] {
-        let (drawn, at, middles) = self.middles.get_or_init(|| {
+    fn middles(
+        &self,
+        model: &Model,
+        deflection: Deflection,
+        tol: Tolerances,
+    ) -> OgeomResult<&[Middle]> {
+        let (drawn, at, middles) = self.middles.get_or_draw(|| {
             let Ok(mesh) = ogeom_mesh::triangulate_face(model, &self.face, deflection, tol) else {
-                return (deflection, tol, Vec::new());
+                return Ok((deflection, tol, Vec::new()));
             };
             if !mesh.has_parameters() {
-                return (deflection, tol, Vec::new());
+                return Ok((deflection, tol, Vec::new()));
             }
             let middles = mesh
                 .triangles
@@ -1240,25 +1294,20 @@ impl PreparedFace {
                     (at, uv)
                 })
                 .collect();
-            (deflection, tol, middles)
-        });
+            Ok((deflection, tol, middles))
+        })?;
         debug_assert!(
             *drawn == deflection && *at == tol,
             "a face's middles are kept for one deflection and tolerance"
         );
-        middles
+        Ok(middles)
     }
 
     /// The face's trimming rings at `deflection`, drawn once.
     fn rings(&self, model: &Model, deflection: Deflection, tol: Tolerances) -> OgeomResult<&Rings> {
         let (surface, _) = self.placed(model)?;
-        match self
-            .rings
-            .get_or_init(|| Rings::of(model, &self.face, surface, deflection, tol))
-        {
-            Ok(rings) => Ok(rings),
-            Err(e) => Err(e.clone()),
-        }
+        self.rings
+            .get_or_draw(|| Rings::of(model, &self.face, surface, deflection, tol))
     }
 
     /// The rings drawn at a tenth of `deflection`'s chord. A ring
@@ -1281,13 +1330,8 @@ impl PreparedFace {
             chord: deflection.chord * 0.1,
             ..deflection
         };
-        match self
-            .fine_rings
-            .get_or_init(|| Rings::of(model, &self.face, surface, fine, tol))
-        {
-            Ok(rings) => Ok(rings),
-            Err(e) => Err(e.clone()),
-        }
+        self.fine_rings
+            .get_or_draw(|| Rings::of(model, &self.face, surface, fine, tol))
     }
 
     /// The widest tolerance among the face's edges and vertices: how far
@@ -1661,8 +1705,8 @@ impl SolidBoundary {
             Ok(std::sync::Arc::new(PreparedFace {
                 placed: std::sync::OnceLock::new(),
                 face: face.clone(),
-                rings: std::sync::OnceLock::new(),
-                fine_rings: std::sync::OnceLock::new(),
+                rings: Drawn::default(),
+                fine_rings: Drawn::default(),
                 surface: data.surface,
                 bound,
                 own,
@@ -1670,7 +1714,7 @@ impl SolidBoundary {
                 reach: tol.confusion().max(data.tolerance.get()),
                 rim: std::sync::OnceLock::new(),
                 seeds: std::sync::OnceLock::new(),
-                middles: std::sync::OnceLock::new(),
+                middles: Drawn::default(),
             }))
         };
         // Where every face keeps its box, preparing is a read per face. A
@@ -1779,7 +1823,7 @@ impl SolidBoundary {
                         (&mut from.rings, &mut to.rings),
                         (&mut from.fine_rings, &mut to.fine_rings),
                     ] {
-                        if matches!(source.get(), Some(Ok(Rings::All(..)))) {
+                        if matches!(source.kept.get(), Some(Ok(Rings::All(..)))) {
                             std::mem::swap(source, target);
                         }
                     }
@@ -2402,7 +2446,7 @@ impl SolidBoundary {
                 aims.push(found.parameters);
             }
             let mut middles: Vec<(f64, (f64, f64))> = prepared
-                .middles(model, ring_deflection, tol)
+                .middles(model, ring_deflection, tol)?
                 .iter()
                 .map(|&(at, uv)| (at.distance(point), uv))
                 .collect();
@@ -4276,6 +4320,86 @@ mod tests {
         let again = SolidBoundary::of_kept(&model, &solid, chord, true, T).unwrap();
         assert!(std::sync::Arc::ptr_eq(&again.prepared, &boundary.prepared));
         assert_eq!(again.wound(&model, apex, T), Some(Containment::In));
+    }
+
+    /// What a cancelled question was drawing of a kept boundary's faces is
+    /// not kept: asked again, each face draws its rings, its holes' rings
+    /// and its mesh's middles as a boundary never cancelled does.
+    #[test]
+    fn a_kept_boundary_asked_while_cancelled_draws_its_faces_again() {
+        let mut model = Model::new();
+        let rims = [(3.0, Direction::Z), (1.0, -Direction::Z)].map(|(r, z)| {
+            let frame = ogeom_math::Frame::about(Point::new(0.0, 0.0, 0.0), z);
+            let circle =
+                ogeom_geom::CircleCurve::new(ogeom_math::Circle::new(frame, r, T).unwrap());
+            let turn = (0.0, std::f64::consts::TAU);
+            let edge = crate::make_edge(&mut model, circle.into(), turn, T).unwrap();
+            crate::make_wire(&mut model, &[edge.shape], T)
+                .unwrap()
+                .shape
+        });
+        let floor = ogeom_geom::PlaneSurface::new(ogeom_math::Plane::new(ogeom_math::Frame::WORLD));
+        let floor = crate::make_face(&mut model, floor.into(), &rims, T).unwrap();
+        let up = Vector::new(0.0, 0.0, 2.0);
+        let tube = crate::make_prism(&mut model, &floor.shape, up, T)
+            .unwrap()
+            .shape;
+        let chord = T.confusion() * 1e4;
+        let deflection = Deflection {
+            chord,
+            angular: 0.05,
+            ..Deflection::default()
+        };
+        let watch = ogeom_core::progress::Watch::new();
+        watch.canceller().cancel();
+        let kept = || SolidBoundary::of_kept(&model, &tube, chord, true, T).unwrap();
+        let cancelled = |e: Option<ogeom_core::OgeomError>| {
+            assert!(
+                matches!(e, Some(ogeom_core::OgeomError::Cancelled)),
+                "{e:?}"
+            );
+        };
+
+        let first = kept();
+        // In the wall, halfway up.
+        let inside = Point::new(2.0, 0.1, 1.0);
+        ogeom_core::progress::watched(&watch, || {
+            cancelled(first.holds(&model, inside, T).err());
+            for face in &first.prepared.faces {
+                cancelled(face.rings(&model, deflection, T).err());
+                cancelled(face.fine_rings(&model, deflection, T).err());
+                cancelled(face.middles(&model, deflection, T).err());
+            }
+        });
+
+        let again = kept();
+        assert!(std::sync::Arc::ptr_eq(&again.prepared, &first.prepared));
+        let fresh = SolidBoundary::of(&model, &tube, chord, T).unwrap();
+        let mut holes = 0;
+        for (face, never) in again.prepared.faces.iter().zip(&fresh.prepared.faces) {
+            if let Rings::Open { holes: drawn, .. } = face.rings(&model, deflection, T).unwrap() {
+                for hole in drawn {
+                    holes += 1;
+                    ogeom_core::progress::watched(&watch, || {
+                        cancelled(hole.ring(&model, &face.face, deflection, T).err());
+                    });
+                    let ring = hole.ring(&model, &face.face, deflection, T).unwrap();
+                    assert!(ring.is_some_and(|ring| ring.len() > 3));
+                }
+            }
+            never.fine_rings(&model, deflection, T).unwrap();
+            face.fine_rings(&model, deflection, T).unwrap();
+            let middles = face.middles(&model, deflection, T).unwrap();
+            assert!(!middles.is_empty());
+            assert_eq!(middles, never.middles(&model, deflection, T).unwrap());
+        }
+        assert_eq!(holes, 2, "each end of the tube has one hole");
+        for (at, side) in [
+            (inside, Containment::In),
+            (Point::new(0.1, 0.2, 1.0), Containment::Out),
+        ] {
+            assert_eq!(again.holds(&model, at, T).unwrap(), side);
+        }
     }
 
     /// A boundary kept for a solid whose faces had no kept box is prepared
