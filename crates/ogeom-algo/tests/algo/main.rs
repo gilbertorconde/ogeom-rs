@@ -2,6 +2,7 @@
 //! crate links once.
 
 mod across_joins;
+mod chart_floors;
 mod cone_caps;
 mod curve_hit;
 mod deviation;
