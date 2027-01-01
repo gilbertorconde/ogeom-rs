@@ -164,6 +164,7 @@ impl Occurrence {
 
 /// One boundary strand source: an edge as one face uses it, with the pcurve
 /// that side of it.
+#[derive(Clone)]
 pub(crate) struct BoundaryEdge {
     /// The edge occurrence's identity, for sharing paves across faces.
     pub(crate) node: EdgeKey,
@@ -290,6 +291,7 @@ pub(crate) fn ordered(range: (f64, f64)) -> (f64, f64) {
 /// A sphere's poles and a cone's apex have no curve to split, but they are
 /// half the chart's boundary. Leave them out and the face's outline does
 /// not close, and nothing can be arranged inside it.
+#[derive(Clone)]
 pub(crate) struct PoleEdge {
     /// Where the pole sits in space.
     pub(crate) point: Point,
@@ -335,10 +337,10 @@ pub(crate) struct GFace {
     /// tests against. Built the first time a probe asks and kept, since the
     /// same face is asked about once per piece that might lie on it. `None`
     /// where a pcurve would not polyline.
-    outline: std::sync::OnceLock<Option<Vec<Vec<Point2>>>>,
+    outline: OutlineCell,
     /// [`GFace::outline`] with its lines' boxes, for asking whether many
     /// points lie inside it.
-    outline_trim: std::sync::OnceLock<Option<arrange::Trim>>,
+    outline_trim: TrimCell,
     /// The holes left out of the arrangement (see [`aside`]): each lies
     /// inside one piece, which takes it back.
     pub(crate) holes_aside: std::sync::Arc<[aside::Hole]>,
@@ -359,27 +361,78 @@ impl GFace {
         self.trim_lines.get_or_init(|| face_trim_lines(self, tol))
     }
 
-    pub(crate) fn outline_trim(&self, tol: Tolerances) -> Option<&arrange::Trim> {
-        self.outline_trim
-            .get_or_init(|| {
-                self.outline(tol)
-                    .map(|lines| arrange::Trim::new(lines.to_vec()))
-            })
-            .as_ref()
+    pub(crate) fn outline(&self, tol: Tolerances) -> Option<&[Vec<Point2>]> {
+        self.read().outline(tol)
     }
 
-    pub(crate) fn outline(&self, tol: Tolerances) -> Option<&[Vec<Point2>]> {
+    /// Each pole's row in the chart: see [`FaceRead::pole_rows`].
+    pub(crate) fn pole_rows(&self, tol: Tolerances) -> OgeomResult<Vec<Vec<Point2>>> {
+        self.read().pole_rows(tol)
+    }
+
+    /// What the work on a pair of faces may read of the face.
+    pub(crate) fn read(&self) -> FaceRead<'_> {
+        FaceRead {
+            surface: &self.surface,
+            bound: &self.bound,
+            filter: &self.filter,
+            chord_scale: self.chord_scale,
+            tolerance: self.tolerance,
+            edges: &self.edges,
+            poles: &self.poles,
+            outline: &self.outline,
+            outline_trim: &self.outline_trim,
+        }
+    }
+}
+
+impl<'a> From<&'a GFace> for FaceRead<'a> {
+    fn from(face: &'a GFace) -> Self {
+        face.read()
+    }
+}
+
+/// Where a face's outline is kept once drawn ([`FaceRead::outline`]).
+pub(crate) type OutlineCell = std::sync::OnceLock<Option<Vec<Vec<Point2>>>>;
+
+/// Where a face's outline is kept with its lines' boxes once built
+/// ([`FaceRead::outline_trim`]).
+pub(crate) type TrimCell = std::sync::OnceLock<Option<arrange::Trim>>;
+
+/// What the work on a pair of faces reads of a face, and all it can read:
+/// its surface, its boxes, its chord scale and tolerance, its boundary
+/// edges and its poles, and the cells its outline and the outline's trim
+/// are kept in, drawn from those alone at the run's tolerances. Its node,
+/// carrier, slits, holes and own surface are not here. Every field but the
+/// cells is written into the question the pair's findings are kept under.
+#[derive(Clone, Copy)]
+pub(crate) struct FaceRead<'a> {
+    pub(crate) surface: &'a SurfaceGeometry,
+    pub(crate) bound: &'a ogeom_math::Aabb,
+    pub(crate) filter: &'a ogeom_math::Aabb,
+    pub(crate) chord_scale: f64,
+    pub(crate) tolerance: f64,
+    pub(crate) edges: &'a [BoundaryEdge],
+    pub(crate) poles: &'a [PoleEdge],
+    pub(crate) outline: &'a OutlineCell,
+    pub(crate) outline_trim: &'a TrimCell,
+}
+
+impl<'a> FaceRead<'a> {
+    /// The face's boundary polylined in its chart, kept in its cell the
+    /// first time it is asked: see [`GFace`]'s `outline`.
+    pub(crate) fn outline(self, tol: Tolerances) -> Option<&'a [Vec<Point2>]> {
         self.outline
             .get_or_init(|| {
                 let mut lines: Vec<Vec<Point2>> = Vec::new();
-                for e in &self.edges {
+                for e in self.edges {
                     lines.push(
                         pcurve_polyline_within_sag(
                             &e.pcurve,
                             e.prange,
                             e.crange,
                             e.crange,
-                            &self.surface,
+                            self.surface,
                             tol,
                         )
                         .ok()?,
@@ -394,7 +447,7 @@ impl GFace {
                                 *orange,
                                 e.crange,
                                 e.crange,
-                                &self.surface,
+                                self.surface,
                                 tol,
                             )
                             .ok()?,
@@ -403,10 +456,21 @@ impl GFace {
                 }
                 lines.extend(self.pole_rows(tol).ok()?);
                 weld_outline_ends(&mut lines, self, tol);
-                bridge_outline_gaps(&mut lines, param_snap(&self.surface, tol));
+                bridge_outline_gaps(&mut lines, param_snap(self.surface, tol));
                 Some(lines)
             })
             .as_deref()
+    }
+
+    /// [`FaceRead::outline`] with its lines' boxes, for asking whether many
+    /// points lie inside it.
+    pub(crate) fn outline_trim(self, tol: Tolerances) -> Option<&'a arrange::Trim> {
+        self.outline_trim
+            .get_or_init(|| {
+                self.outline(tol)
+                    .map(|lines| arrange::Trim::new(lines.to_vec()))
+            })
+            .as_ref()
     }
 
     /// Each pole's row in the chart, end to end: the stretch of the
@@ -414,7 +478,7 @@ impl GFace {
     /// columns (a sphere's pole) is level with a containment ray, but one
     /// along them (a patch whose every row ends in one point) is crossed
     /// like any other side.
-    pub(crate) fn pole_rows(&self, tol: Tolerances) -> OgeomResult<Vec<Vec<Point2>>> {
+    pub(crate) fn pole_rows(self, tol: Tolerances) -> OgeomResult<Vec<Vec<Point2>>> {
         self.poles
             .iter()
             .map(|pole| {
