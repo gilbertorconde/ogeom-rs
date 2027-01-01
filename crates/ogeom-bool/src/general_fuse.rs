@@ -2327,8 +2327,7 @@ fn fused_as(
                                         )
                                     })
                         {
-                            interiors =
-                                arrange::interior_points_of(&every.points(), tol.parametric());
+                            interiors = every.interior_points(tol.parametric());
                         }
                     }
                     for candidate in &interiors {

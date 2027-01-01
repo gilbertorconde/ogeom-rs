@@ -93,9 +93,17 @@ pub fn surface_surface(
         (S::Torus(t), S::Sphere(s)) => axial_sphere_torus(s.sphere(), t.torus(), tol),
         (S::Plane(p), S::Cone(c)) => plane_cone(p.plane(), c.cone(), heights(c), tol),
         (S::Cone(c), S::Plane(p)) => plane_cone(p.plane(), c.cone(), heights(c), tol),
-        (S::Cylinder(x), S::Cone(c)) => coaxial_cylinder_cone(x.cylinder(), c.cone(), tol),
-        (S::Cone(c), S::Cylinder(x)) => coaxial_cylinder_cone(x.cylinder(), c.cone(), tol),
-        (S::Cone(x), S::Cone(y)) => coaxial_cones(x.cone(), y.cone(), tol),
+        (S::Cylinder(x), S::Cone(c)) => {
+            coaxial_cylinder_cone(x.cylinder(), c.cone(), heights(c), tol)
+        }
+        (S::Cone(c), S::Cylinder(x)) => {
+            coaxial_cylinder_cone(x.cylinder(), c.cone(), heights(c), tol)
+        }
+        (S::Cone(x), S::Cone(y)) => coaxial_cones(x.cone(), y.cone(), heights(x), tol),
+        (S::Cone(c), S::Sphere(s)) => axial_cone_sphere(c.cone(), heights(c), s.sphere(), tol),
+        (S::Sphere(s), S::Cone(c)) => axial_cone_sphere(c.cone(), heights(c), s.sphere(), tol),
+        (S::Cone(c), S::Torus(t)) => coaxial_cone_torus(c.cone(), heights(c), t.torus(), tol),
+        (S::Torus(t), S::Cone(c)) => coaxial_cone_torus(c.cone(), heights(c), t.torus(), tol),
         _ => ogeom_bail!(
             NotDone,
             "this pair of surfaces has no closed-form intersection; it needs \
@@ -428,7 +436,7 @@ fn coaxial_cylinders(
     b: ogeom_math::Cylinder,
     tol: Tolerances,
 ) -> OgeomResult<Meeting> {
-    if !a.axis().is_coaxial(b.axis(), tol) {
+    if !a.axis().is_collinear(b.axis(), tol) {
         // Equal radii with intersecting axes: the one crossing whose quartic
         // factors, into the two ellipses in the axes' bisector planes, each
         // an oblique plane section the plane machinery already speaks. The
@@ -567,10 +575,15 @@ fn coaxial_cylinder_sphere(
         // The sphere's equator lies on the cylinder, and they are tangent
         // along it rather than crossing.
         let centre = sphere.centre();
-        return Ok(match circle_on(centre, axis.direction, r, tol) {
-            Some(circle) => Meeting::Along(vec![circle]),
-            None => Meeting::Apart,
-        });
+        return about_one_axis(
+            circle_on(centre, axis.direction, r, tol)
+                .into_iter()
+                .collect(),
+            axis,
+            Meridian::Line(0.0),
+            None,
+            tol,
+        );
     }
     // Two circles, symmetric about the sphere's centre.
     let reach = radius.mul_add(radius, -(r * r)).max(0.0).sqrt();
@@ -581,11 +594,7 @@ fn coaxial_cylinder_sphere(
             out.push(circle);
         }
     }
-    Ok(if out.is_empty() {
-        Meeting::Apart
-    } else {
-        Meeting::Along(out)
-    })
+    about_one_axis(out, axis, Meridian::Line(0.0), None, tol)
 }
 
 /// A plane perpendicular to a torus's axis: apart, one tangent circle, or two
@@ -735,7 +744,7 @@ fn coaxial_cylinder_torus(
     torus: ogeom_math::Torus,
     tol: Tolerances,
 ) -> OgeomResult<Meeting> {
-    if !cylinder.axis().is_coaxial(torus.axis(), tol) {
+    if !cylinder.axis().is_collinear(torus.axis(), tol) {
         ogeom_bail!(
             NotDone,
             "a cylinder off a torus's axis meets it in a quartic space curve, \
@@ -780,11 +789,7 @@ fn coaxial_cylinder_torus(
             )
         })
         .collect();
-    Ok(if circles.is_empty() {
-        Meeting::Apart
-    } else {
-        Meeting::Along(circles)
-    })
+    about_one_axis(circles, cylinder.axis(), Meridian::Line(0.0), None, tol)
 }
 
 /// A plane square to a cone's axis: the parallel at that height, or the apex.
@@ -1057,9 +1062,10 @@ fn rulings_in(
 fn coaxial_cylinder_cone(
     cylinder: ogeom_math::Cylinder,
     cone: ogeom_math::Cone,
+    window: (f64, f64),
     tol: Tolerances,
 ) -> OgeomResult<Meeting> {
-    if !cylinder.axis().is_coaxial(cone.axis(), tol) {
+    if !cylinder.axis().is_collinear(cone.axis(), tol) {
         ogeom_bail!(
             NotDone,
             "a cylinder off a cone's axis meets it in a curve only the \
@@ -1080,11 +1086,22 @@ fn coaxial_cylinder_cone(
             )
         })
         .collect();
-    Ok(if circles.is_empty() {
-        Meeting::Apart
-    } else {
-        Meeting::Along(circles)
-    })
+    // The cylinder's meridian is the axis's parallel, the cone's leans its
+    // half angle off it: at `s` along the cone's from a crossing the two
+    // stand `s sin(a)` apart.
+    let crossing = cone.half_angle().sin().abs();
+    let reach = |_: f64, _: f64, budget: f64| (crossing > 0.0).then_some(budget / crossing);
+    about_one_axis(
+        circles,
+        cylinder.axis(),
+        Meridian::Line(0.0),
+        Some(Window {
+            cone: &cone,
+            heights: window,
+            reach: &reach,
+        }),
+        tol,
+    )
 }
 
 /// Two cones sharing an axis: the same surface, the shared apex, or the
@@ -1096,9 +1113,10 @@ fn coaxial_cylinder_cone(
 fn coaxial_cones(
     a: ogeom_math::Cone,
     b: ogeom_math::Cone,
+    window: (f64, f64),
     tol: Tolerances,
 ) -> OgeomResult<Meeting> {
-    if !a.axis().is_coaxial(b.axis(), tol) {
+    if !a.axis().is_collinear(b.axis(), tol) {
         ogeom_bail!(
             NotDone,
             "two cones that do not share an axis meet in a curve only the \
@@ -1106,27 +1124,42 @@ fn coaxial_cones(
         );
     }
     let axis = a.axis();
-    // Both radius functions expressed against `a`'s height origin. The axes
-    // share a sense (`is_coaxial` checked), so the slopes compare directly.
+    // Both radius functions expressed against `a`'s height origin and
+    // sense: `b`'s height runs against `a`'s where its axis points the
+    // other way, and its slope reads negated.
+    let sense = axis.direction.dot(b.axis().direction).signum();
     let lift = (b.axis().location - a.axis().location).dot(axis.direction.vector());
-    let (slope_a, slope_b) = (a.half_angle().tan(), b.half_angle().tan());
+    let (slope_a, slope_b) = (a.half_angle().tan(), sense * b.half_angle().tan());
     let (ref_a, ref_b) = (
         a.reference_radius(),
         slope_b.mul_add(-lift, b.reference_radius()),
     );
-    if (slope_a - slope_b).abs() <= tol.angular() && (ref_a - ref_b).abs() <= tol.confusion() {
+    // A radius line and its negative are one cone, the far nappe's
+    // radius running negative.
+    if ((slope_a - slope_b).abs() <= tol.angular() && (ref_a - ref_b).abs() <= tol.confusion())
+        || ((slope_a + slope_b).abs() <= tol.angular() && (ref_a + ref_b).abs() <= tol.confusion())
+    {
         return Ok(Meeting::Same);
     }
     // Where the radius lines cross, on the same nappes or (one radius the
     // other's negative) on opposite ones, past an apex: each crossing is a
     // parallel, or a shared apex where the radius there is zero.
-    let mut heights: Vec<f64> = Vec::new();
+    // Each crossing with the angle the radius lines cross at there.
+    let lean_b = sense * b.half_angle();
+    let mut crossings: Vec<(f64, f64)> = Vec::new();
     if (slope_a - slope_b).abs() > tol.angular() {
-        heights.push((ref_b - ref_a) / (slope_a - slope_b));
+        crossings.push((
+            (ref_b - ref_a) / (slope_a - slope_b),
+            (a.half_angle() - lean_b).sin().abs(),
+        ));
     }
     if (slope_a + slope_b).abs() > tol.angular() {
-        heights.push(-(ref_a + ref_b) / (slope_a + slope_b));
+        crossings.push((
+            -(ref_a + ref_b) / (slope_a + slope_b),
+            (a.half_angle() + lean_b).sin().abs(),
+        ));
     }
+    let heights: Vec<f64> = crossings.iter().map(|&(height, _)| height).collect();
     let mut circles: Vec<Curve> = Vec::new();
     let mut touches: Vec<Point> = Vec::new();
     for height in heights {
@@ -1145,12 +1178,372 @@ fn coaxial_cones(
             circles.push(circle);
         }
     }
-    Ok(if !circles.is_empty() {
-        Meeting::Along(circles)
+    if !circles.is_empty() {
+        // At `s` along `a`'s radius line from a crossing the lines stand
+        // `s sin` of the angle they cross at apart.
+        let reach = |height: f64, _: f64, budget: f64| {
+            let near = |&(h, _): &(f64, f64)| (h - height).abs();
+            let &(_, crossing) = crossings
+                .iter()
+                .min_by(|x, y| near(x).total_cmp(&near(y)))?;
+            (crossing > 0.0).then_some(budget / crossing)
+        };
+        about_one_axis(
+            circles,
+            b.axis(),
+            Meridian::Line(b.half_angle()),
+            Some(Window {
+                cone: &a,
+                heights: window,
+                reach: &reach,
+            }),
+            tol,
+        )
     } else if !touches.is_empty() {
-        Meeting::Touching(touches)
+        Ok(Meeting::Touching(touches))
     } else {
+        Ok(Meeting::Apart)
+    }
+}
+
+/// A sphere centred on a cone's axis: where the cone's radius line meets
+/// the sphere's circle in a meridian plane, each meeting a parallel, or the
+/// apex where it lands there. A sphere off the axis meets the cone in a
+/// curve only the marcher traces.
+fn axial_cone_sphere(
+    cone: ogeom_math::Cone,
+    window: (f64, f64),
+    sphere: ogeom_math::Sphere,
+    tol: Tolerances,
+) -> OgeomResult<Meeting> {
+    let axis = cone.axis();
+    if axis.distance_to(sphere.centre()) > tol.confusion() {
+        ogeom_bail!(
+            NotDone,
+            "a sphere off a cone's axis meets it in a curve only the general \
+             marching intersector can trace"
+        );
+    }
+    let lift = (sphere.centre() - axis.location).dot(axis.direction.vector());
+    cone_meets_profile(
+        &cone,
+        window,
+        &[(ogeom_math::Point2::new(0.0, lift), sphere.radius())],
+        ogeom_math::Axis::new(sphere.centre(), axis.direction),
+        tol,
+    )
+}
+
+/// A torus sharing a cone's axis: where the cone's radius line meets the
+/// tube's circles in a meridian plane, each meeting a parallel.
+fn coaxial_cone_torus(
+    cone: ogeom_math::Cone,
+    window: (f64, f64),
+    torus: ogeom_math::Torus,
+    tol: Tolerances,
+) -> OgeomResult<Meeting> {
+    let axis = cone.axis();
+    if !axis.is_collinear(torus.axis(), tol) {
+        ogeom_bail!(
+            NotDone,
+            "a torus off a cone's axis meets it in a curve only the general \
+             marching intersector can trace"
+        );
+    }
+    let lift = (torus.axis().location - axis.location).dot(axis.direction.vector());
+    let (major, minor) = (torus.major_radius(), torus.minor_radius());
+    cone_meets_profile(
+        &cone,
+        window,
+        &[
+            (ogeom_math::Point2::new(major, lift), minor),
+            (ogeom_math::Point2::new(-major, lift), minor),
+        ],
+        torus.axis(),
+        tol,
+    )
+}
+
+/// Where a cone meets a surface of revolution about its axis whose
+/// meridian is `circles`, each a centre `(radius, height)` in the cone's
+/// meridian plane and a radius, the height read along the cone's axis
+/// from its location: the parallels at the points the cone's radius line
+/// `r(h) = r0 + h tan(a)` meets them, or the apex where a meeting lands
+/// there. `other` is that surface's axis, against which the parallels
+/// are held ([`about_one_axis`]).
+///
+/// The full meridian plane holds the cone as the radius line and its
+/// mirror across the axis, and the surface as `circles` and their mirrors;
+/// the line meeting a circle's mirror is the mirror of the mirror line
+/// meeting the circle, so the one line met with every circle given finds
+/// every parallel, a point past the apex (a negative radius) the parallel
+/// of its size on the far nappe. A line within the confusion distance of
+/// tangent to a circle, counting what the axes' offset can add at the
+/// foot ([`axis_error`]), touches it along the parallel at the foot.
+fn cone_meets_profile(
+    cone: &ogeom_math::Cone,
+    window: (f64, f64),
+    circles: &[(ogeom_math::Point2, f64)],
+    other: ogeom_math::Axis,
+    tol: Tolerances,
+) -> OgeomResult<Meeting> {
+    let axis = cone.axis();
+    let slope = cone.half_angle().tan();
+    let start = ogeom_math::Point2::new(cone.reference_radius(), 0.0);
+    let run = ogeom_math::Vector2::new(slope, 1.0);
+    let run = run * (1.0 / run.magnitude());
+    // What the axes' offset can move a parallel of the cone at a height off
+    // the surface about `other`, and the most it can anywhere in the
+    // window: the bound is convex along the axis, so it is greatest at the
+    // window's ends.
+    let error_at = |height: f64| {
+        axis_error(
+            axis.location + axis.direction.vector() * height,
+            cone.radius_at(height).abs(),
+            axis.direction,
+            other,
+            Meridian::Round,
+        )
+    };
+    let spread = error_at(window.0).max(error_at(window.1));
+    let mut points: Vec<ogeom_math::Point2> = Vec::new();
+    for &(centre, radius) in circles {
+        let to = centre - start;
+        let along = to.x.mul_add(run.x, to.y * run.y);
+        let foot = start + run * along;
+        let off = foot.distance(centre);
+        // The line stands `gap` outside the circle at its foot, inside
+        // where negative, and no nearer anywhere: each point of the line
+        // is at least `off` from the circle's centre. A tangent is stated
+        // only where the gap and what the axes can add at the foot stay
+        // within the confusion distance together; a miss only where the
+        // gap is past what the axes can close anywhere in the window; and
+        // a gap between is a touch or a near miss only the marcher tells
+        // apart.
+        let gap = off - radius;
+        let slack = error_at(foot.y);
+        let found = if gap.abs() + slack <= tol.confusion() {
+            vec![foot]
+        } else if gap > tol.confusion() + spread {
+            continue;
+        } else if gap < -(tol.confusion() + slack) {
+            let half = radius.mul_add(radius, -(off * off)).max(0.0).sqrt();
+            vec![foot + run * half, foot - run * half]
+        } else {
+            ogeom_bail!(
+                NotDone,
+                "a cone's radius line passes {gap:.3e} from a meridian circle of a \
+                 surface about an axis a rounding apart, within what the axes' \
+                 offset can close: a touch or a near miss only the general \
+                 marching intersector can tell apart"
+            );
+        };
+        for p in found {
+            let seen = points.iter().any(|q| {
+                (q.x.abs() - p.x.abs()).abs() <= tol.confusion()
+                    && (q.y - p.y).abs() <= tol.confusion()
+            });
+            if !seen {
+                points.push(p);
+            }
+        }
+    }
+    let mut parallels: Vec<Curve> = Vec::new();
+    let mut touches: Vec<Point> = Vec::new();
+    for p in points {
+        let centre = axis.location + axis.direction.vector() * p.y;
+        if p.x.abs() <= tol.confusion() {
+            touches.push(centre);
+        } else if let Some(circle) = cone_parallel(cone, centre, p.x.abs(), tol) {
+            parallels.push(circle);
+        }
+    }
+    if parallels.is_empty() {
+        return Ok(if touches.is_empty() {
+            Meeting::Apart
+        } else {
+            Meeting::Touching(touches)
+        });
+    }
+    // From the crossing at a height, along the radius line toward the
+    // window (`toward` the sign of the way up the axis), to where the line
+    // stands `budget` off that crossing's circle. With `u` the run's
+    // component along the crossing less the circle's centre and `D` their
+    // distance, the line at `s` stands `sqrt(D^2 + 2us + s^2) - R` off, a
+    // convex function of `s` that is zero at the crossing: climbing (`u`
+    // positive) it passes `budget` at the nearer root of
+    // `s^2 + 2us + D^2 - (R + budget)^2`; falling into the circle it passes
+    // `-budget` at the nearer root of `s^2 + 2us + D^2 - (R - budget)^2`,
+    // and where that has none the line never goes that deep and runs on to
+    // the circle's other crossing.
+    let reach = |height: f64, toward: f64, budget: f64| -> Option<f64> {
+        let p = ogeom_math::Point2::new(slope.mul_add(height, cone.reference_radius()), height);
+        let miss = |&(c, r): &(ogeom_math::Point2, f64)| (p.distance(c) - r).abs();
+        let &(c, r) = circles.iter().min_by(|x, y| miss(x).total_cmp(&miss(y)))?;
+        let to = p - c;
+        let u = toward * to.x.mul_add(run.x, to.y * run.y);
+        let distance = to.x.hypot(to.y);
+        if u > 0.0 {
+            let room = (r + budget).mul_add(r + budget, -(distance * distance));
+            Some(u.mul_add(u, room).max(0.0).sqrt() - u)
+        } else {
+            let deep = r - budget;
+            if deep <= 0.0 {
+                return None;
+            }
+            let room = u.mul_add(u, deep.mul_add(deep, -(distance * distance)));
+            (room >= 0.0).then(|| -u - room.sqrt())
+        }
+    };
+    about_one_axis(
+        parallels,
+        other,
+        Meridian::Round,
+        Some(Window {
+            cone,
+            heights: window,
+            reach: &reach,
+        }),
+        tol,
+    )
+}
+
+/// The meridian of the surface a parallel is held against
+/// ([`about_one_axis`]), in its half plane.
+#[derive(Debug, Clone, Copy)]
+enum Meridian {
+    /// A line leaning this angle off the axis: a cylinder's at zero, a
+    /// cone's at its half angle.
+    Line(f64),
+    /// A circle: a sphere's, or a torus's tube.
+    Round,
+}
+
+/// The cone face a closed form worked its parallels on: its window of
+/// heights, and how far from a parallel the two meridians, as worked, stay
+/// within a distance of each other ([`about_one_axis`]).
+struct Window<'a> {
+    cone: &'a ogeom_math::Cone,
+    heights: (f64, f64),
+    /// From the parallel at a height, along the cone's radius line toward
+    /// the window (up the axis where the second argument is positive), the
+    /// length to where the meridians as worked stand the third argument
+    /// apart; `None` where they never do on that side.
+    reach: &'a dyn Fn(f64, f64, f64) -> Option<f64>,
+}
+
+/// How far a parallel of `radius` centred at `centre`, square to `normal`,
+/// can stand off the surface about `other` whose meridian is `meridian`,
+/// where it lies on that surface as read off the axis it was worked on.
+///
+/// Against `other` through `q` at an angle `t` to `normal` in either sense,
+/// every point of the parallel is within `e_r = d + r (1 - cos t)` of the
+/// radius it was worked at, read from `other`, `d` the centre's distance
+/// from `other`, and within `e_h = |c - q| t + r sin t` of the height, read
+/// along it. Moved that far in its half plane, a point stands off a
+/// meridian line leaning `a` off the axis by at most
+/// `e_r cos a + e_h |sin a|`, and off a meridian circle by at most the
+/// two's hypotenuse. Along an axis each of `d`, `|c - q|` and the radius
+/// of a cone's parallels is convex, and so is the bound.
+fn axis_error(
+    centre: Point,
+    radius: f64,
+    normal: ogeom_math::Direction,
+    other: ogeom_math::Axis,
+    meridian: Meridian,
+) -> f64 {
+    let turn = normal.angle(other.direction);
+    let turn = turn.min(core::f64::consts::PI - turn);
+    let across = other.distance_to(centre) + radius * (1.0 - turn.cos());
+    let along = (centre - other.location)
+        .magnitude()
+        .mul_add(turn, radius * turn.sin());
+    match meridian {
+        Meridian::Line(lean) => across.mul_add(lean.cos().abs(), along * lean.sin().abs()),
+        Meridian::Round => across.hypot(along),
+    }
+}
+
+/// The parallels a closed form for two surfaces about one axis found, as
+/// the meeting they make, where each holds on the surface whose axis it
+/// was not worked on to within the confusion distance. The pair is left
+/// to the marcher where one does not.
+///
+/// The closed forms work on one surface's axis and read the other's
+/// meridian off it: exact where the two axes are one line, and off by
+/// [`axis_error`] where a placement left them a rounding apart.
+/// [`Axis::is_collinear`](ogeom_math::Axis::is_collinear) at the axes'
+/// locations, which each form asks first, bounds the offset there, but a
+/// parallel far along the axis from both locations can stand further off.
+///
+/// Such a parallel outside `window`, the heights of the cone face it was
+/// worked on, is left out where no meeting of the surfaces as stated can
+/// reach the window from it. A point of the cone meets the other surface
+/// only where, as worked, it stands within the bound of the other's
+/// meridian; along the cone's radius line from the parallel to the
+/// window's further end the bound is at most the greater of its values at
+/// the two, by its convexity, and the window's reach
+/// ([`Window::reach`]) says how far from the parallel the meridians stay
+/// that close. Only a parallel further from the window than that, by more
+/// than the confusion distance, is left out: every meeting near it then
+/// lies outside the window, as the section leaves out every parallel
+/// outside a face's window. One nearer is left to the marcher.
+fn about_one_axis(
+    parallels: Vec<Curve>,
+    other: ogeom_math::Axis,
+    meridian: Meridian,
+    window: Option<Window<'_>>,
+    tol: Tolerances,
+) -> OgeomResult<Meeting> {
+    let mut held: Vec<Curve> = Vec::with_capacity(parallels.len());
+    for parallel in parallels {
+        let Curve::Circle(circle) = &parallel else {
+            held.push(parallel);
+            continue;
+        };
+        let circle = circle.circle();
+        let centre = circle.centre();
+        let off = axis_error(centre, circle.radius(), circle.frame().z(), other, meridian);
+        if off <= tol.confusion() {
+            held.push(parallel);
+            continue;
+        }
+        let beyond = window.as_ref().is_some_and(|w| {
+            let (lo, hi) = (w.heights.0.min(w.heights.1), w.heights.0.max(w.heights.1));
+            let height = w.cone.frame().to_local(centre).z;
+            let (end, toward) = if height > hi {
+                (hi, -1.0)
+            } else if height < lo {
+                (lo, 1.0)
+            } else {
+                return false;
+            };
+            let axis = w.cone.axis();
+            let further = if toward < 0.0 { lo } else { hi };
+            let at_further = axis_error(
+                axis.location + axis.direction.vector() * further,
+                w.cone.radius_at(further).abs(),
+                axis.direction,
+                other,
+                meridian,
+            );
+            (w.reach)(height, toward, off.max(at_further))
+                .is_some_and(|reach| (height - end).abs() > reach + tol.confusion())
+        });
+        if !beyond {
+            ogeom_bail!(
+                NotDone,
+                "two surfaces about axes a rounding apart meet in a parallel \
+                 {off:.3e} off the one it was not worked on, past the \
+                 confusion distance: a curve only the general marching \
+                 intersector can trace"
+            );
+        }
+    }
+    Ok(if held.is_empty() {
         Meeting::Apart
+    } else {
+        Meeting::Along(held)
     })
 }
 
@@ -1180,7 +1573,7 @@ fn coaxial_tori(
     b: ogeom_math::Torus,
     tol: Tolerances,
 ) -> OgeomResult<Meeting> {
-    if !a.axis().is_coaxial(b.axis(), tol) {
+    if !a.axis().is_collinear(b.axis(), tol) {
         ogeom_bail!(
             NotDone,
             "two tori that do not share an axis meet in a curve only the \
@@ -1222,11 +1615,7 @@ fn coaxial_tori(
             )
         })
         .collect();
-    Ok(if circles.is_empty() {
-        Meeting::Apart
-    } else {
-        Meeting::Along(circles)
-    })
+    about_one_axis(circles, b.axis(), Meridian::Round, None, tol)
 }
 
 /// Where circles in a meridian plane meet, on the plane's own side of the
@@ -1312,11 +1701,13 @@ fn axial_sphere_torus(
             )
         })
         .collect();
-    Ok(if circles.is_empty() {
-        Meeting::Apart
-    } else {
-        Meeting::Along(circles)
-    })
+    about_one_axis(
+        circles,
+        ogeom_math::Axis::new(sphere.centre(), axis.direction),
+        Meridian::Round,
+        None,
+        tol,
+    )
 }
 
 /// Where an axis crosses a plane.

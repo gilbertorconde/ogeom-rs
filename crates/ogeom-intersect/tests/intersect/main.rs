@@ -7,6 +7,7 @@ mod support;
 
 mod branch_points;
 mod bspline_boundary_pcurve;
+mod coaxial;
 mod cone_apex;
 mod hard;
 mod instruments;

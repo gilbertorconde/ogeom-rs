@@ -1,22 +1,20 @@
 //! Fine rings: a planar piece's rings resampled off their exact curves.
 
 use super::*;
+use ogeom_core::predicates::{Exact, Predicates as _, Sign};
 
 /// How many chords a curved strand of a planar piece is resampled into.
 pub(crate) const FINE: usize = 1024;
 
-/// How many of a resampled arc's chords are passed over together where a
-/// ray cannot reach them.
-pub(crate) const FINE_BLOCK: usize = 32;
-
 /// A planar piece's rings resampled finely off their exact curves. The
 /// piece's own polylines bow inside a curved strand by more than the width
 /// of a sliver beside it, so a probe picked inside them can stand outside
-/// the piece. These rings hold it to a few microns.
+/// the piece. These rings hold it to a few microns, and a circular strand
+/// exactly: a ray is met with the circle itself, so a ring narrower than
+/// any chord's bow is still read as the curves bound it.
 ///
-/// A circular strand's samples are drawn as a ray asks for them: a ray
-/// meets a circle in at most two places, and the samples far from its
-/// height cannot be crossed by it.
+/// A circular strand's samples are drawn when first asked for: its ends
+/// and middle to be crossed, the rest only to offer interior points.
 pub(crate) struct FineRings<'a> {
     rings: Vec<Vec<FinePart<'a>>>,
     tol: Tolerances,
@@ -75,26 +73,64 @@ impl FineArc<'_> {
         1e-9 * (1.0 + self.circle.radius() + centre.x.abs() + centre.y.abs())
     }
 
-    /// Whether a horizontal ray from `p` may cross a chord between samples
-    /// `lo` and `hi`. Every sample between them lies within the arc's length
-    /// between their parameters of sample `lo`, so where that reach stays
-    /// wholly above or below `p`'s height no chord there straddles it. A
-    /// parameter folded across its domain's end inside the block, or a
-    /// sample that is not finite, leaves the block to be asked chord by
-    /// chord.
-    fn may_cross(&self, lo: usize, hi: usize, p: Point2, tol: Tolerances) -> bool {
-        let (t0, t1) = (self.parameter(lo), self.parameter(hi));
-        #[allow(clippy::cast_precision_loss)]
-        let step = (self.to - self.from) * ((hi - lo) as f64 / FINE as f64);
-        let unfolded = self
-            .wrap
-            .is_none_or(|(a, b)| ((t1 - t0) - step).abs() <= 0.5 * (b - a).abs());
-        let start = self.point(lo, tol);
-        let reach = self.circle.radius() * (t1 - t0).abs() + self.slack();
-        if !(unfolded && reach.is_finite() && start.y.is_finite() && p.y.is_finite()) {
+    /// Whether a horizontal ray from `p` crosses the arc an odd number of
+    /// times.
+    ///
+    /// The arc and its chord bound a region: the disc cut by the chord's
+    /// line, on the side the arc's middle is, or the whole disc where the
+    /// arc is a whole turn. A ray from a point off that boundary crosses
+    /// it an odd number of times just where the point is inside, so it
+    /// crosses the arc an odd number of times where that differs from its
+    /// crossing the chord, the chord counted as every other chord is.
+    fn crossed(&self, p: Point2, tol: Tolerances) -> bool {
+        let (a, b) = (self.point(0, tol), self.point(FINE, tol));
+        arrange::ray_crosses(a, b, p) != self.holds(p, tol)
+    }
+
+    /// Whether `q` lies in the region the arc and its chord bound
+    /// ([`FineArc::crossed`]).
+    fn holds(&self, q: Point2, tol: Tolerances) -> bool {
+        let centre = self.circle.centre();
+        let r = self.circle.radius();
+        if (q - centre).square_magnitude() >= r * r {
+            return false;
+        }
+        self.beside_chord(q, tol)
+    }
+
+    /// Whether `q` lies on the side of the arc's chord the arc's middle
+    /// does, or the arc is a whole turn: a point of the arc's circle does
+    /// just where it lies on the arc.
+    fn beside_chord(&self, q: Point2, tol: Tolerances) -> bool {
+        let (a, b, middle) = (
+            self.point(0, tol),
+            self.point(FINE, tol),
+            self.point(FINE / 2, tol),
+        );
+        if (self.to - self.from).abs() > core::f64::consts::PI && a.distance(b) <= self.slack() {
             return true;
         }
-        start.y - reach <= p.y && start.y + reach >= p.y
+        let side = |x: Point2| Exact::orient2d([a.x, a.y], [b.x, b.y], [x.x, x.y]);
+        let wanted = side(middle);
+        wanted != Sign::Zero && side(q) == wanted
+    }
+
+    /// Where the line at height `y` crosses the arc: the circle's
+    /// crossings that lie on it.
+    fn crossings_at(&self, y: f64, tol: Tolerances, out: &mut Vec<f64>) {
+        let centre = self.circle.centre();
+        let r = self.circle.radius();
+        let rise = y - centre.y;
+        let squared = r.mul_add(r, -(rise * rise));
+        if squared <= 0.0 {
+            return;
+        }
+        let half = squared.sqrt();
+        for x in [centre.x - half, centre.x + half] {
+            if self.beside_chord(Point2::new(x, y), tol) {
+                out.push(x);
+            }
+        }
     }
 
     /// The greatest x and the least and greatest y any sample may have,
@@ -243,6 +279,7 @@ impl<'a> FineRings<'a> {
                 inside = !inside;
             }
         };
+        let mut arcs = false;
         let mut first: Option<Point2> = None;
         let mut last: Option<Point2> = None;
         for part in ring {
@@ -254,15 +291,8 @@ impl<'a> FineRings<'a> {
                     (points[0], points[points.len() - 1])
                 }
                 FinePart::Arc(arc) => {
-                    let mut lo = 0;
-                    while lo < FINE {
-                        let hi = (lo + FINE_BLOCK).min(FINE);
-                        if arc.may_cross(lo, hi, p, tol) {
-                            for i in lo..hi {
-                                flip(arc.point(i, tol), arc.point(i + 1, tol));
-                            }
-                        }
-                        lo = hi;
+                    if arc.crossed(p, tol) {
+                        arcs = !arcs;
                     }
                     let ends = (arc.point(0, tol), arc.point(FINE, tol));
                     if arc.reversed { (ends.1, ends.0) } else { ends }
@@ -277,7 +307,83 @@ impl<'a> FineRings<'a> {
         if let (Some(first), Some(last)) = (first, last) {
             flip(last, first);
         }
-        inside
+        inside != arcs
+    }
+
+    /// Where the line at height `y` crosses `ring`: each strand's chords
+    /// and arcs, the joins between strands and the closing join, a chord
+    /// crossed where [`arrange::ray_crosses`] would count it.
+    fn ring_crossings_at(&self, ring: &[FinePart<'_>], y: f64, out: &mut Vec<f64>) {
+        let tol = self.tol;
+        let mut chord = |a: Point2, b: Point2| {
+            if (a.y > y) != (b.y > y) {
+                out.push(a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y));
+            }
+        };
+        let mut first: Option<Point2> = None;
+        let mut last: Option<Point2> = None;
+        let mut arcs: Vec<&FineArc<'_>> = Vec::new();
+        for part in ring {
+            let (head, tail) = match part {
+                FinePart::Points(points) => {
+                    for w in points.windows(2) {
+                        chord(w[0], w[1]);
+                    }
+                    (points[0], points[points.len() - 1])
+                }
+                FinePart::Arc(arc) => {
+                    arcs.push(arc);
+                    let ends = (arc.point(0, tol), arc.point(FINE, tol));
+                    if arc.reversed { (ends.1, ends.0) } else { ends }
+                }
+            };
+            if let Some(at) = last {
+                chord(at, head);
+            }
+            first.get_or_insert(head);
+            last = Some(tail);
+        }
+        if let (Some(first), Some(last)) = (first, last) {
+            chord(last, first);
+        }
+        for arc in arcs {
+            arc.crossings_at(y, tol, out);
+        }
+    }
+
+    /// Points inside the rings as their curves bound them, a circular
+    /// strand as its circle does: at each height the points
+    /// [`arrange::interior_points_of`] offers over the rings drawn in full
+    /// stand at, the middle of the widest stretch of that height inside
+    /// the rings, then those points themselves where inside. A sliver
+    /// narrower than the drawn chords bow may have no drawn point inside
+    /// it, and has these.
+    pub(crate) fn interior_points(&self, snap: f64) -> Vec<Point2> {
+        let drawn = arrange::interior_points_of(&self.points(), snap);
+        let mut out: Vec<Point2> = Vec::new();
+        for q in &drawn {
+            if out.iter().any(|p| (p.y - q.y).abs() <= snap) {
+                continue;
+            }
+            let mut crossings = Vec::new();
+            for ring in &self.rings {
+                self.ring_crossings_at(ring, q.y, &mut crossings);
+            }
+            crossings.sort_by(f64::total_cmp);
+            let widest = crossings
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .max_by(|[a0, a1], [b0, b1]| (a1 - a0).total_cmp(&(b1 - b0)));
+            if let Some(&[from, to]) = widest {
+                let p = Point2::new(f64::midpoint(from, to), q.y);
+                if self.inside(p) {
+                    out.push(p);
+                }
+            }
+        }
+        out.extend(drawn.into_iter().filter(|q| self.inside(*q)));
+        out
     }
 
     /// Whether a ray from `p` cannot reach `ring`: every sample of it lies
@@ -473,14 +579,18 @@ fn inside_exactly_past(
     // it, or an edge's own doubt where wider) is on it: a sliver that thin is
     // welded, no parity speaks for such a point, and the outline's reading
     // stands. One at the weld distance itself is read exactly, as two drums
-    // that far apart are sectioned.
+    // that far apart are sectioned. The distance is the one the hug reads a
+    // section's run along an edge by, the curve's own and not a chord's: a
+    // chord stands inside an arc by its sag, and a point a curved rim's
+    // doubt inside it would be read on the rim here and off it by the hug,
+    // its side then taken from the outline's coarser chords.
     let at = face.surface.point_at(p.x, p.y, tol).ok()?;
     for e in &face.edges {
         let doubt = (e.standoff * 2.0).max(floor);
         if !e.bound.expanded(doubt).contains(at) {
             continue;
         }
-        if distance_to_edge_curve(&e.curve, e.crange, at, tol).ok()? <= doubt {
+        if hug_distance(&e.curve, e.crange, at, tol).ok()? <= doubt {
             return None;
         }
     }
