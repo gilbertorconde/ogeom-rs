@@ -2403,11 +2403,36 @@ pub(crate) fn doubt_of(face: &GFace, stated: bool) -> f64 {
 /// on the face where it is. Never more than [`doubt_of`], the face's
 /// loosest.
 pub(crate) fn doubt_at(face: &GFace, p: Point, stated: bool, tol: Tolerances) -> OgeomResult<f64> {
-    let mut doubt = face
-        .holes_aside
+    doubt_over(
+        face,
+        face.edges.iter(),
+        p,
+        stated,
+        doubt_of(face, stated),
+        tol,
+    )
+}
+
+/// What the face holds every point within before its edges are read: its
+/// own tolerance and its holes set aside.
+fn doubt_start(face: &GFace) -> f64 {
+    face.holes_aside
         .iter()
-        .fold(face.tolerance, |acc, hole| acc.max(hole.doubt));
-    for e in &face.edges {
+        .fold(face.tolerance, |acc, hole| acc.max(hole.doubt))
+}
+
+/// [`doubt_at`] read over `edges` only, in their order, capped at
+/// `loosest`.
+fn doubt_over<'e>(
+    face: &GFace,
+    edges: impl Iterator<Item = &'e BoundaryEdge>,
+    p: Point,
+    stated: bool,
+    loosest: f64,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    let mut doubt = doubt_start(face);
+    for e in edges {
         for (end, radius) in e.ends {
             let reach = if stated {
                 radius.max(e.tolerance)
@@ -2426,7 +2451,93 @@ pub(crate) fn doubt_at(face: &GFace, p: Point, stated: bool, tol: Tolerances) ->
             doubt = along;
         }
     }
-    Ok(doubt.min(doubt_of(face, stated)))
+    Ok(doubt.min(loosest))
+}
+
+/// [`doubt_at`] asked at many points of one face, each asking only the
+/// edges that can change its answer there.
+///
+/// An edge changes nothing at `p`, and reads nothing of its curve, when
+/// neither end holds `p` and what it stands off is no more than the
+/// doubt the face starts from, which never falls. The ends are read from
+/// a grid that returns every end within its reach of `p` on each axis,
+/// the reach widened past what rounding takes off a distance
+/// ([`crate::bins::beyond`]). The edges left are asked in their order,
+/// as [`doubt_at`] asks them, so the answer, and any error it meets, is
+/// the same.
+pub(crate) struct DoubtsAt<'a> {
+    face: &'a GFace,
+    stated: bool,
+    /// The face's loosest doubt, [`doubt_of`], where the grid is kept.
+    loosest: f64,
+    /// The edges that may stand off by more than the starting doubt.
+    standing_off: Vec<usize>,
+    /// Each edge's ends, by edge, with the widest reach any end holds,
+    /// or `None` where a walk over every edge is as quick.
+    ends: Option<(crate::bins::Bins, f64)>,
+}
+
+impl<'a> DoubtsAt<'a> {
+    pub(crate) fn new(face: &'a GFace, stated: bool) -> Self {
+        let mut doubts = Self {
+            face,
+            stated,
+            loosest: f64::NAN,
+            standing_off: Vec::new(),
+            ends: None,
+        };
+        if face.edges.len() <= 16 {
+            return doubts;
+        }
+        let start = doubt_start(face);
+        let along = |e: &BoundaryEdge| e.standoff * if stated { 1.0 } else { 2.0 };
+        let reach = |e: &BoundaryEdge, radius: f64| {
+            if stated {
+                radius.max(e.tolerance)
+            } else {
+                radius + e.tolerance
+            }
+        };
+        let widest = face
+            .edges
+            .iter()
+            .flat_map(|e| e.ends.iter().map(|&(_, radius)| reach(e, radius)))
+            .fold(0.0_f64, f64::max);
+        let mut grid = crate::bins::Bins::new(widest);
+        for (k, e) in face.edges.iter().enumerate() {
+            for (end, _) in e.ends {
+                grid.insert(end, k);
+            }
+        }
+        doubts.loosest = doubt_of(face, stated);
+        doubts.standing_off = (0..face.edges.len())
+            .filter(|&k| along(&face.edges[k]) > start)
+            .collect();
+        doubts.ends = Some((grid, widest));
+        doubts
+    }
+
+    /// [`doubt_at`] at `p`.
+    pub(crate) fn at(&self, p: Point, tol: Tolerances) -> OgeomResult<f64> {
+        let Some((grid, widest)) = &self.ends else {
+            return doubt_at(self.face, p, self.stated, tol);
+        };
+        let mut asked = Vec::new();
+        if !grid.near_into(p, crate::bins::beyond(*widest), &mut asked) {
+            return doubt_at(self.face, p, self.stated, tol);
+        }
+        asked.extend_from_slice(&self.standing_off);
+        asked.sort_unstable();
+        asked.dedup();
+        doubt_over(
+            self.face,
+            asked.into_iter().map(|k| &self.face.edges[k]),
+            p,
+            self.stated,
+            self.loosest,
+            tol,
+        )
+    }
 }
 
 /// One hug decision for each stretch of an edge, shared by every section

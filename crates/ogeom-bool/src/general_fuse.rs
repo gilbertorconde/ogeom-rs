@@ -1100,6 +1100,7 @@ fn fused_as(
         // tight edge elsewhere on the face keeps its crossing, as it does on
         // the face across that edge.
         let mut ends: Vec<(usize, usize, Point2, Point, f64)> = Vec::new();
+        let doubts = DoubtsAt::new(face, stated);
         for (si, st) in strands.iter().enumerate() {
             if st.polyline.len() < 2 || true_pole(&st.tag) {
                 continue;
@@ -1110,7 +1111,7 @@ fn fused_as(
                 let Ok(q) = face.surface.point_at(at.x, at.y, tol) else {
                     continue;
                 };
-                let mut weld = doubt_at(face, q, stated, tol)?.max(near);
+                let mut weld = doubts.at(q, tol)?.max(near);
                 if let Tag::Section { section, .. } = st.tag {
                     weld = weld.max(doubt_at(other(section), q, stated, tol)?);
                     // An exact section's stop read at an exact edge's end
@@ -1334,6 +1335,40 @@ fn fused_as(
         // the chart, they stand on a pole's line, whose ends the pole keeps
         // apart.
         let poled = strands.iter().any(|st| true_pole(&st.tag));
+        let vertices: Vec<(Point, f64)> = face
+            .edges
+            .iter()
+            .flat_map(|e| {
+                e.vertices.iter().zip(e.ends).map(|(&v, (_, radius))| {
+                    (
+                        v,
+                        if stated {
+                            radius.max(e.tolerance)
+                        } else {
+                            radius + e.tolerance
+                        },
+                    )
+                })
+            })
+            .collect();
+        let contact_vertices_of = |k: usize| match strands[ends[k].0].tag {
+            Tag::Contact { contact, .. } => edge_vertices.get(&contacts[contact].node),
+            _ => None,
+        };
+        let meeting = WeldIndex::new(
+            &ends,
+            &reach,
+            face_snap,
+            &vertices,
+            contact_vertices_of,
+            tol.confusion(),
+        );
+        #[cfg(feature = "test-hooks")]
+        work::add(|w| {
+            let (pairs, read) = meeting.asked(vertices.len());
+            w.weld_pairs += pairs;
+            w.weld_vertex_reads += read;
+        });
         let one_vertex = |i: usize, j: usize| -> bool {
             let (a, b) = (ends[i].3, ends[j].3);
             let (from, to) = (ends[i].2, ends[j].2);
@@ -1343,26 +1378,13 @@ fn fused_as(
             let close = from.distance(to) <= reach[i] + reach[j];
             let contact_vertices = [i, j]
                 .into_iter()
-                .filter_map(|k| match strands[ends[k].0].tag {
-                    Tag::Contact { contact, .. } => edge_vertices.get(&contacts[contact].node),
-                    _ => None,
-                })
+                .filter_map(&contact_vertices_of)
                 .flatten()
                 .copied();
-            face.edges
-                .iter()
-                .flat_map(|e| {
-                    e.vertices.iter().zip(e.ends).map(|(&v, (_, radius))| {
-                        (
-                            v,
-                            if stated {
-                                radius.max(e.tolerance)
-                            } else {
-                                radius + e.tolerance
-                            },
-                        )
-                    })
-                })
+            // Only a vertex within reach of the first end can pass.
+            meeting
+                .near_vertex(i, vertices.len())
+                .map(|k| vertices[k])
                 .chain(contact_vertices)
                 .any(|(v, within)| {
                     a.distance(v) <= within
@@ -1482,7 +1504,7 @@ fn fused_as(
         let mut weldable: Vec<(usize, usize)> = Vec::new();
         for i in 0..ends.len() {
             let wide = reach[i] > face_snap;
-            for j in 0..ends.len() {
+            for j in meeting.candidates(i) {
                 if j == i || !wide && (j < i || !edge_end(i) || !edge_end(j)) {
                     continue;
                 }
@@ -1520,7 +1542,7 @@ fn fused_as(
         let mut alike: Vec<usize> = (0..ends.len()).collect();
         let mut alike_members: Vec<Vec<usize>> = (0..ends.len()).map(|k| vec![k]).collect();
         for i in 0..ends.len() {
-            for j in i + 1..ends.len() {
+            for j in meeting.alike_after(i) {
                 if !same_point(i, j) {
                     continue;
                 }
@@ -2691,6 +2713,226 @@ fn fused_as(
     })
 }
 
+/// Below this many end pairs and end-vertex pairs on a face, the weld
+/// between strand ends walks them all: the grids would cost more.
+const WALKED_PAIRS: usize = 1 << 12;
+
+/// A strand end a face weld asks about, as [`fused_as`] lists them: the
+/// strand, which end, the end in the chart and in space, and its weld.
+type WeldEnd = (usize, usize, Point2, Point, f64);
+
+/// Which pairs of a face's strand ends the weld between ends in
+/// [`fused_as`] can join, read from grids rather than by walking every
+/// pair of ends and, for each, every vertex of the face.
+///
+/// The weld joins two ends on three tests, and each bounds how far apart
+/// the two can stand:
+///
+/// - Within the first end's reach in the chart: the plain distance
+///   between the two chart points, no period folded in, at most that
+///   end's reach (its weld, from the tolerances of the edges, vertices
+///   and sections near it, read in the chart).
+/// - At one vertex: both ends within the vertex's reach of it in space,
+///   the vertex's radius and its edge's tolerance (the wider of the two
+///   where every feature is one only within what it states, else their
+///   sum). The vertex is the face's, or one ending the other solid's
+///   edge that a contact strand of either end runs along, whose reach is
+///   its radius and its edge's tolerance summed. Space has no period.
+/// - At one point: the two ends within the confusion of each other in
+///   space.
+///
+/// Each test compares a computed distance against a reach `r`, so a grid
+/// asked for every entry within [`bins::beyond`]`(r)` of a point on each
+/// axis returns every end or vertex that can pass. Only those candidates
+/// are then asked, by the same tests, in ascending order, so the weld
+/// joins the same pairs in the same order as a walk over every pair.
+struct WeldIndex {
+    /// How many ends there are.
+    ends: usize,
+    /// For each end, the face's vertices it stands within the reach of,
+    /// in space, as indices into the list the index was built over,
+    /// ascending: no other vertex holds it. `None` where the weld walks
+    /// every vertex.
+    near_vertex: Option<Vec<Vec<usize>>>,
+    /// For each end, every end it may join, ascending, or `None` where
+    /// the weld walks every pair.
+    candidates: Option<Vec<Vec<usize>>>,
+    /// For each end, every later end within the confusion of it in
+    /// space, ascending, or `None` where the weld walks every pair.
+    alike: Option<Vec<Vec<usize>>>,
+}
+
+/// The indices in `every`, or where `some` lists them, those.
+fn range_or<'a>(
+    every: core::ops::Range<usize>,
+    some: Option<&'a [usize]>,
+) -> impl Iterator<Item = usize> + 'a {
+    let (every, some) = some.map_or((every, &[][..]), |some| (0..0, some));
+    every.chain(some.iter().copied())
+}
+
+/// `more` ends added to `list`, of `ends` in all. An end found through
+/// many vertices is listed once for each until the list passes twice the
+/// ends, when its repeats go, so that it never holds more than three times
+/// the ends.
+fn add_ends(list: &mut Vec<usize>, more: &[usize], ends: usize) {
+    list.extend_from_slice(more);
+    if list.len() > 2 * ends {
+        list.sort_unstable();
+        list.dedup();
+    }
+}
+
+impl WeldIndex {
+    /// The index over `ends`, each with its reach in the chart in
+    /// `reach`; an end reaching past `face_snap` joins within that reach.
+    /// `vertices` are the face's vertices with the reach each holds an end
+    /// within, and `contact_vertices_of` gives an end's contact vertices.
+    /// Two ends at one point stand within `confusion` in space.
+    fn new<'a>(
+        ends: &[WeldEnd],
+        reach: &[f64],
+        face_snap: f64,
+        vertices: &[(Point, f64)],
+        contact_vertices_of: impl Fn(usize) -> Option<&'a [(Point, f64); 2]>,
+        confusion: f64,
+    ) -> Self {
+        let n = ends.len();
+        if n.saturating_mul(n.max(vertices.len())) <= WALKED_PAIRS {
+            return Self {
+                ends: n,
+                near_vertex: None,
+                candidates: None,
+                alike: None,
+            };
+        }
+        let holds = |e: &WeldEnd, k: usize| e.3.distance(vertices[k].0) <= vertices[k].1;
+        let mut found = Vec::new();
+        let widest = vertices.iter().fold(0.0_f64, |acc, v| acc.max(v.1));
+        let mut grid = bins::Bins::new(widest);
+        for (k, v) in vertices.iter().enumerate() {
+            grid.insert(v.0, k);
+        }
+        let near_vertex: Vec<Vec<usize>> = ends
+            .iter()
+            .map(|e| {
+                let answered = grid.near_into(e.3, bins::beyond(widest), &mut found);
+                range_or(0..vertices.len(), answered.then_some(&found[..]))
+                    .filter(|&k| holds(e, k))
+                    .collect()
+            })
+            .collect();
+        let mut candidates: Vec<Vec<usize>> = vec![Vec::new(); n];
+        // Ends within reach of one vertex of the face.
+        let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); vertices.len()];
+        for (i, near) in near_vertex.iter().enumerate() {
+            for &k in near {
+                at_vertex[k].push(i);
+            }
+        }
+        for (i, near) in near_vertex.iter().enumerate() {
+            for &k in near {
+                add_ends(&mut candidates[i], &at_vertex[k], n);
+            }
+        }
+        // Ends within reach of one contact vertex, with the end whose
+        // contact it ends.
+        let contact: Vec<(usize, Point, f64)> = (0..n)
+            .filter_map(|k| contact_vertices_of(k).map(|vs| (k, vs)))
+            .flat_map(|(k, vs)| vs.iter().map(move |&(v, within)| (k, v, within)))
+            .collect();
+        if !contact.is_empty() {
+            let widest = contact.iter().fold(0.0_f64, |acc, c| acc.max(c.2));
+            let mut grid = bins::Bins::new(widest);
+            for (i, e) in ends.iter().enumerate() {
+                grid.insert(e.3, i);
+            }
+            for &(owner, v, within) in &contact {
+                let answered = grid.near_into(v, bins::beyond(within), &mut found);
+                let near: Vec<usize> = range_or(0..n, answered.then_some(&found[..]))
+                    .filter(|&i| ends[i].3.distance(v) <= within)
+                    .collect();
+                for &i in &near {
+                    add_ends(&mut candidates[i], &near, n);
+                    add_ends(&mut candidates[i], &[owner], n);
+                }
+            }
+        }
+        // Ends within a wide end's reach in the chart.
+        let wide: Vec<usize> = (0..n).filter(|&i| reach[i] > face_snap).collect();
+        if !wide.is_empty() {
+            let widest = wide.iter().fold(0.0_f64, |acc, &i| acc.max(reach[i]));
+            let mut grid = bins::Bins::new(widest);
+            let at = |i: usize| Point::new(ends[i].2.x, ends[i].2.y, 0.0);
+            for i in 0..n {
+                grid.insert(at(i), i);
+            }
+            for &i in &wide {
+                let answered = grid.near_into(at(i), bins::beyond(reach[i]), &mut found);
+                candidates[i].extend(
+                    range_or(0..n, answered.then_some(&found[..]))
+                        .filter(|&j| ends[i].2.distance(ends[j].2) <= reach[i]),
+                );
+            }
+        }
+        for c in &mut candidates {
+            c.sort_unstable();
+            c.dedup();
+        }
+        // Later ends within the confusion in space.
+        let mut grid = bins::Bins::new(confusion);
+        for (i, e) in ends.iter().enumerate() {
+            grid.insert(e.3, i);
+        }
+        let alike: Vec<Vec<usize>> = ends
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let answered = grid.near_into(e.3, bins::beyond(confusion), &mut found);
+                range_or(0..n, answered.then_some(&found[..]))
+                    .filter(|&j| j > i && e.3.distance(ends[j].3) <= confusion)
+                    .collect()
+            })
+            .collect();
+        Self {
+            ends: n,
+            near_vertex: Some(near_vertex),
+            candidates: Some(candidates),
+            alike: Some(alike),
+        }
+    }
+
+    /// The vertices, of the `count` the index was built over, that may
+    /// hold end `i`, ascending.
+    fn near_vertex(&self, i: usize, count: usize) -> impl Iterator<Item = usize> + '_ {
+        range_or(0..count, self.near_vertex.as_ref().map(|c| &c[i][..]))
+    }
+
+    /// The ends end `i` may join, ascending.
+    fn candidates(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        range_or(0..self.ends, self.candidates.as_ref().map(|c| &c[i][..]))
+    }
+
+    /// The ends after end `i` that may stand at one point with it,
+    /// ascending.
+    fn alike_after(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        range_or(i + 1..self.ends, self.alike.as_ref().map(|c| &c[i][..]))
+    }
+
+    /// The pairs of ends the weld asks about, and the vertices of the face
+    /// it reads for them.
+    #[cfg(feature = "test-hooks")]
+    fn asked(&self, vertices: usize) -> (usize, usize) {
+        (0..self.ends).fold((0, 0), |(pairs, read), i| {
+            let asked = self.candidates(i).count();
+            (
+                pairs + asked + self.alike_after(i).count(),
+                read + asked * self.near_vertex(i, vertices).count(),
+            )
+        })
+    }
+}
+
 /// Whether a degenerate edge, running from `ends.0` to `ends.1` in
 /// `surface`'s chart, is a stub on a surface regular there rather than a
 /// pole the surface collapses to.
@@ -3143,4 +3385,133 @@ pub(crate) fn faces_apart(
     let margin = reads(face_f) + reads(face_g) + h_c + h_d + tol.confusion() * 1e-3;
     let clear = |face: &GFace, p: Point| crate::pieces::off_by_more(&face.surface, p, margin, tol);
     clear(face_g, c.at) && clear(face_f, d.at)
+}
+
+#[cfg(test)]
+mod weld_index_tests {
+    use super::*;
+    use core::f64::consts::PI;
+
+    /// A small linear congruential generator: the same cases every run.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn unit(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            #[allow(clippy::cast_precision_loss, reason = "53 random bits")]
+            let bits = (self.0 >> 11) as f64;
+            bits * f64::EPSILON / 2.0
+        }
+    }
+
+    /// Every end within reach of every vertex: each end lists the others
+    /// once, and holds no list as long as the vertices times the ends.
+    #[test]
+    fn an_index_of_ends_all_within_reach_keeps_each_once() {
+        let n = 100;
+        let vertices: Vec<(Point, f64)> = (0..100_u32)
+            .map(|k| (Point::new(f64::from(k) * 1e-6, 0.0, 0.0), 1.0))
+            .collect();
+        let ends: Vec<WeldEnd> = vertices
+            .iter()
+            .enumerate()
+            .map(|(k, v)| (k, 0, Point2::new(0.0, 0.0), v.0, 0.0))
+            .collect();
+        let index = WeldIndex::new(&ends, &vec![1e-7; n], 1e-7, &vertices, |_| None, 1e-7);
+        assert!(index.candidates.is_some(), "the grids are used");
+        for list in index.candidates.iter().flatten() {
+            assert!(list.iter().copied().eq(0..n));
+            assert!(list.capacity() <= 6 * n, "{}", list.capacity());
+        }
+    }
+
+    /// Every pair of ends the weld's tests can join is a candidate of the
+    /// first, every vertex holding an end is near it, and every later end
+    /// within the confusion is alike: checked against a walk over every
+    /// pair, on ends placed at exactly a vertex's reach, another end's
+    /// reach or the confusion from it, in each direction, at the origin
+    /// and ten thousand and a million millimetres out.
+    #[test]
+    fn the_index_holds_every_pair_the_walk_joins() {
+        let confusion = 1e-7;
+        // At 1e6 the grid of the confusion spans too many cells and gives
+        // way to the walk.
+        for far in [0.0_f64, 1e4, 1e6] {
+            let mut rng = Lcg(far.to_bits() ^ 7);
+            let direction = |rng: &mut Lcg| {
+                let (a, z) = (rng.unit() * 2.0 * PI, rng.unit() * 2.0 - 1.0);
+                let r = (1.0 - z * z).sqrt();
+                Vector::new(r * a.cos(), r * a.sin(), z)
+            };
+            let vertices: Vec<(Point, f64)> = (0..60)
+                .map(|k| {
+                    let at = Point::new(far + f64::from(k % 8), far + f64::from(k / 8), far);
+                    (at, 1e-7 * 10f64.powf(rng.unit() * 3.0))
+                })
+                .collect();
+            let contact = [(Point::new(far + 3.5, far + 2.5, far), 2e-5); 2];
+            let mut ends: Vec<WeldEnd> = Vec::new();
+            let mut reach: Vec<f64> = Vec::new();
+            for k in 0..150_usize {
+                let q = match k % 3 {
+                    0 => {
+                        let (v, within) = vertices[k % vertices.len()];
+                        v + direction(&mut rng) * within
+                    }
+                    1 => ends[k - 1].3 + direction(&mut rng) * confusion,
+                    _ => contact[0].0 + direction(&mut rng) * contact[0].1,
+                };
+                let chart = if k % 5 == 4 {
+                    let (from, r) = (ends[k - 1].2, reach[k - 1]);
+                    let a = rng.unit() * 2.0 * PI;
+                    Point2::new(from.x + r * a.cos(), from.y + r * a.sin())
+                } else {
+                    Point2::new(q.x, q.y)
+                };
+                ends.push((k, 0, chart, q, 0.0));
+                reach.push(1e-6 * 10f64.powf(rng.unit() * 2.0));
+            }
+            let face_snap = 2e-6;
+            let contact_of = |k: usize| k.is_multiple_of(7).then_some(&contact);
+            let index = WeldIndex::new(&ends, &reach, face_snap, &vertices, contact_of, confusion);
+            assert!(index.candidates.is_some(), "the grids are used");
+            let holds = |p: Point, (v, within): (Point, f64)| p.distance(v) <= within;
+            let mut joined = [0_usize; 3];
+            for i in 0..ends.len() {
+                let near: Vec<usize> = index.near_vertex(i, vertices.len()).collect();
+                let candidates: Vec<usize> = index.candidates(i).collect();
+                let alike: Vec<usize> = index.alike_after(i).collect();
+                for (k, &v) in vertices.iter().enumerate() {
+                    if holds(ends[i].3, v) {
+                        assert!(near.contains(&k), "far {far}: end {i} vertex {k}");
+                    }
+                }
+                for j in 0..ends.len() {
+                    let (a, b) = (ends[i].3, ends[j].3);
+                    let in_chart =
+                        reach[i] > face_snap && ends[i].2.distance(ends[j].2) <= reach[i];
+                    let at_vertex = vertices
+                        .iter()
+                        .chain([i, j].into_iter().filter_map(contact_of).flatten())
+                        .any(|&v| holds(a, v) && holds(b, v));
+                    if in_chart || at_vertex {
+                        joined[usize::from(at_vertex)] += 1;
+                        assert!(candidates.contains(&j), "far {far}: ends {i} and {j}");
+                    }
+                    if j > i && a.distance(b) <= confusion {
+                        joined[2] += 1;
+                        assert!(alike.contains(&j), "far {far}: ends {i} and {j} alike");
+                    }
+                }
+                assert!(
+                    candidates.len() < ends.len() / 2,
+                    "far {far}: end {i} asks most"
+                );
+            }
+            assert!(joined.iter().all(|&n| n > 20), "far {far}: {joined:?}");
+        }
+    }
 }

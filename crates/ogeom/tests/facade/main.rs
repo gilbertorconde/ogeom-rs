@@ -37,6 +37,7 @@ mod boolean_grazing_drill;
 mod boolean_history;
 mod boolean_junction_trim;
 mod boolean_loose_nesting;
+mod boolean_many_rings;
 mod boolean_near_coplanar;
 mod boolean_nesting;
 mod boolean_pole_drill;
