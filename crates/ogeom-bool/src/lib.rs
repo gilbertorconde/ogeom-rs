@@ -88,7 +88,7 @@ pub use self_union::self_union;
 
 use ogeom_algo::{
     Built, Containment, History, is_shell_closed, make_edge_between, make_face_on, make_vertex,
-    make_wire, sew_around, sew_around_within, shape_bounds,
+    make_wire, sew_around, shape_bounds,
 };
 use ogeom_core::diag::{self, Channel};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
@@ -1333,6 +1333,13 @@ fn or_nested(
 /// against the true surfaces, within that of a face read as on it, and
 /// within the ring chord of a trim too. A boundary that cannot be prepared,
 /// or a point no ray settles, shows nothing.
+///
+/// The prepared boundary reads a point on a face only within the face's
+/// own tolerance and its box, grown by the chord: a vertex it reads out is
+/// read again against each face of `outer` whose box, grown by that much,
+/// holds it, within what the vertex is read at, and is not out where one
+/// of those faces reads it in or on. A face that cannot read it leaves it
+/// out.
 fn stands_out(model: &Model, inner: &Shape, outer: &Shape, tol: Tolerances) -> OgeomResult<bool> {
     let mut summed = 0.0;
     for shape in [inner, outer] {
@@ -1355,6 +1362,43 @@ fn stands_out(model: &Model, inner: &Shape, outer: &Shape, tol: Tolerances) -> O
     if boundaries.is_empty() {
         return Ok(false);
     }
+    let chord = tol.confusion() * 1e4;
+    let deflection = ogeom_mesh::Deflection {
+        chord,
+        angular: 0.05,
+        ..ogeom_mesh::Deflection::default()
+    };
+    // Each face of `outer` with its box, read the first time a vertex reads
+    // out. A box found on a mesh may fall short by the mesh's chord.
+    let mut faces: Option<Vec<(Shape, ogeom_math::Aabb)>> = None;
+    let mut near_a_face = |at: Point, read: Tolerances| -> OgeomResult<bool> {
+        if faces.is_none() {
+            let mut boxed = Vec::new();
+            for face in explore_unique(model, outer, ShapeType::Face)? {
+                let bound = match model.face_bounds(&face) {
+                    Some(kept) => kept,
+                    None => ogeom_algo::shape_bounds(model, &face, tol)?,
+                };
+                boxed.push((
+                    face,
+                    bound.expanded(ogeom_mesh::Deflection::default().chord),
+                ));
+            }
+            faces = Some(boxed);
+        }
+        for (face, bound) in faces.iter().flatten() {
+            if !bound.expanded(read.confusion() + chord).contains(at) {
+                continue;
+            }
+            // A face that cannot read the point leaves it standing out.
+            match ogeom_algo::classify_on_face(model, face, at, deflection, read) {
+                Ok(ogeom_algo::Containment::In | ogeom_algo::Containment::On) => return Ok(true),
+                Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(false)
+    };
     for vertex in explore_unique(model, inner, ShapeType::Vertex)? {
         let Some(data) = model.node(&vertex).and_then(|n| n.data().as_vertex()) else {
             continue;
@@ -1372,7 +1416,7 @@ fn stands_out(model: &Model, inner: &Shape, outer: &Shape, tol: Tolerances) -> O
                 }
             }
         }
-        if out {
+        if out && !near_a_face(at, read)? {
             return Ok(true);
         }
     }

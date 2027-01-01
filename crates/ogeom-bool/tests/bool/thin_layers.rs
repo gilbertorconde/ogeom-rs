@@ -469,6 +469,509 @@ fn a_loose_edge_away_from_a_layer_leaves_it_as_it_is() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// A plate `[0,1]^2 x [0,w]`, and a tool over `[0.25,0.75]^2` running from
+/// `bottom` to `top`, every edge and vertex of the tool stating `loose`.
+fn plate_and_loose_tool(
+    model: &mut Model,
+    place: &Placement,
+    w: f64,
+    (bottom, top): (f64, f64),
+    loose: f64,
+) -> (Shape, Shape) {
+    let plate = place.block(model, (0.0, 0.0, 0.0), (1.0, 1.0, w));
+    let tool = place.block(model, (0.25, 0.25, bottom), (0.5, 0.5, top - bottom));
+    for kind in [ShapeType::Edge, ShapeType::Vertex] {
+        for node in explore_unique(model, &tool, kind).unwrap() {
+            model
+                .widen(&node, ogeom_core::Tolerance::new_in(loose, T).unwrap())
+                .unwrap();
+        }
+    }
+    (plate, tool)
+}
+
+/// Every operation on a plate and a tool through it, or standing on its
+/// floor inside it, whose edges and vertices state `loose`. Standing
+/// inside, the floor stands `w / 2` off each face of the plate, and only
+/// widths where that is more than [`SUMMED`] are asked: a layer no thicker
+/// than what its faces state together may go.
+fn a_loose_tool_through_a_plate(pick: impl Fn(&Placement) -> bool, widths: &[f64], loose: &[f64]) {
+    let mut failed = Vec::new();
+    for &loose in loose {
+        for (shape, through) in [("through", true), ("standing inside", false)] {
+            let span = |w: f64| if through { (-0.5, 0.5) } else { (w / 2.0, 1.0) };
+            let widths: Vec<f64> = widths
+                .iter()
+                .copied()
+                .filter(|&w| through || w / 2.0 > SUMMED)
+                .collect();
+            failed.extend(
+                every_way_in(
+                    placements().into_iter().filter(&pick).collect(),
+                    &widths,
+                    |_, _| false,
+                    |model, place, w| plate_and_loose_tool(model, place, w, span(w), loose),
+                    |w| {
+                        let (bottom, top) = span(w);
+                        Volumes {
+                            a: w,
+                            b: 0.25 * (top - bottom),
+                            common: 0.25 * (w - bottom.max(0.0)),
+                        }
+                    },
+                    |w| 0.25 * w,
+                    |_, _, _, _, _| Vec::new(),
+                )
+                .into_iter()
+                .map(|f| format!("{shape}, loose {loose:e}: {f}")),
+            );
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn a_loose_tool_through_a_plate_is_parted_by_it() {
+    // A plate a micron thick through a tool whose edges and vertices state
+    // a millimetre, and the tool standing inside the plate from its middle:
+    // the plate's top and bottom cross each loose edge a micron apart, and
+    // the tool's floor stands half a micron under the plate's top. Each
+    // crossing and corner is its own vertex: the tool less the plate is two
+    // solids, and every other operation is the closed-form volume.
+    a_loose_tool_through_a_plate(
+        |p| matches!(p.name, "turned" | "turned and far"),
+        &[1e-6],
+        &[1e-3],
+    );
+}
+
+/// A plate `[0,1]^2 x [0,w]` across the corner of a unit box over
+/// `[0.5,1.5]^2 x [-0.5,0.5]`, every edge and vertex of the plate stating
+/// `loose`, and of the box as well where `both`.
+fn loose_plate_across_a_corner(
+    model: &mut Model,
+    place: &Placement,
+    w: f64,
+    loose: f64,
+    both: bool,
+) -> (Shape, Shape) {
+    let plate = place.block(model, (0.0, 0.0, 0.0), (1.0, 1.0, w));
+    let tool = place.block(model, (0.5, 0.5, -0.5), (1.0, 1.0, 1.0));
+    let widened: &[&Shape] = if both { &[&plate, &tool] } else { &[&plate] };
+    for shape in widened {
+        for kind in [ShapeType::Edge, ShapeType::Vertex] {
+            for node in explore_unique(model, shape, kind).unwrap() {
+                model
+                    .widen(&node, ogeom_core::Tolerance::new_in(loose, T).unwrap())
+                    .unwrap();
+            }
+        }
+    }
+    (plate, tool)
+}
+
+#[test]
+fn a_loose_plate_across_a_corner_keeps_each_corner_it_crosses() {
+    // The plate's top and bottom cross each face of the box's corner a
+    // layer apart, on two edges of the plate whose tolerance reaches past
+    // the layer: each crossing is its own vertex. Every result is read by
+    // its volume and by its vertices, edges and faces, which a weld across
+    // the layer changes while leaving the volume as it was, and no vertex
+    // states more than the loosest input does.
+    let mut failed = Vec::new();
+    let turned = placements()
+        .into_iter()
+        .find(|p| p.name == "turned")
+        .unwrap();
+    for (w, loose) in [(1e-5, 1e-3), (1e-3, 1e-2)] {
+        for both in [false, true] {
+            for swap in [false, true] {
+                for name in ["fuse", "common", "cut"] {
+                    let mut model = Model::new();
+                    let (a, b) = loose_plate_across_a_corner(&mut model, &turned, w, loose, both);
+                    let (a, b) = if swap { (b, a) } else { (a, b) };
+                    let made = match name {
+                        "fuse" => ogeom_bool::fuse(&mut model, &a, &b, T),
+                        "common" => ogeom_bool::common(&mut model, &a, &b, T),
+                        _ => ogeom_bool::cut(&mut model, &a, &b, T),
+                    };
+                    // Volume, vertices, edges and faces, in closed form.
+                    let (want, counts) = match (name, swap) {
+                        ("fuse", _) => (1.0 + 0.75 * w, [20, 30, 12]),
+                        ("common", _) => (0.25 * w, [8, 12, 6]),
+                        (_, false) => (0.75 * w, [12, 18, 8]),
+                        (_, true) => (1.0 - 0.25 * w, [16, 24, 10]),
+                    };
+                    let case = format!(
+                        "width {w:e}, loose {loose:e}, both {both}, swapped {swap}: {name}"
+                    );
+                    let built = match made {
+                        Ok(built) => built.shape,
+                        Err(e) => {
+                            failed.push(format!("{case}: refused: {e}"));
+                            continue;
+                        }
+                    };
+                    let diagnosis = check(&model, &built, T).unwrap();
+                    let got = volume_properties(&model, &built, Deflection::default(), T)
+                        .map_or(0.0, |p| p.mass);
+                    let count =
+                        |kind| explore_unique(&model, &built, kind).map_or(0, |all| all.len());
+                    let found = [
+                        count(ShapeType::Vertex),
+                        count(ShapeType::Edge),
+                        count(ShapeType::Face),
+                    ];
+                    let widest = explore_unique(&model, &built, ShapeType::Vertex)
+                        .unwrap()
+                        .iter()
+                        .filter_map(|v| model.tolerance_of(v).ok().flatten())
+                        .map(|t| t.get())
+                        .fold(0.0, f64::max);
+                    if !diagnosis.is_valid() {
+                        failed.push(format!("{case}: invalid: {diagnosis}"));
+                    } else if (got - want).abs() > 1e-9 * want.max(1e-6) {
+                        failed.push(format!(
+                            "{case}: a volume of {got:.12e}, where {want:.12e} is exact"
+                        ));
+                    } else if found != counts {
+                        failed.push(format!(
+                            "{case}: {found:?} vertices, edges and faces, where {counts:?} are exact"
+                        ));
+                    } else if widest > loose + T.confusion() {
+                        failed.push(format!(
+                            "{case}: a vertex states {widest:e}, past the loosest input's {loose:e}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn a_loose_drum_through_a_plate_keeps_its_seam_s_crossings_where_they_are() {
+    // A drum of radius 0.25 on (0.5, 0.5) from -0.5 to 0.5, its edges and
+    // vertices stating `loose`, through a plate `[0,1]^2 x [0,w]` stating
+    // that too where `both`. The drum's seam crosses the plate's bottom
+    // and top a layer apart, and the seam's piece between them is shorter
+    // in the drum's chart than the chart's weld. Each crossing is its own
+    // vertex, where it is: every vertex stands on the grid the inputs make
+    // (the plate's corners, the drum's rim at each height), and one off the
+    // drum's seam and caps states no more than the plate does.
+    // The operations keeping the plate's piece of the drum's wall are left
+    // out: they refuse at this width and placement, with no edge widened.
+    let (w, r) = (1e-6, 0.25);
+    let turned = placements()
+        .into_iter()
+        .find(|p| p.name == "turned")
+        .unwrap();
+    let mut failed = Vec::new();
+    for loose in [1e-5, 1e-3] {
+        for both in [false, true] {
+            for (name, swap) in [("fuse", false), ("fuse", true), ("cut", true)] {
+                let mut model = Model::new();
+                let plate = turned.block(&mut model, (0.0, 0.0, 0.0), (1.0, 1.0, w));
+                let at = Frame::new(
+                    turned.point((0.5, 0.5, -0.5)),
+                    turned.frame.z(),
+                    turned.frame.x(),
+                    T,
+                )
+                .unwrap();
+                let drum = make_cylinder(&mut model, at, r, 1.0, T).unwrap().shape;
+                let widened: &[&Shape] = if both { &[&plate, &drum] } else { &[&drum] };
+                for shape in widened {
+                    for kind in [ShapeType::Edge, ShapeType::Vertex] {
+                        for node in explore_unique(&model, shape, kind).unwrap() {
+                            model
+                                .widen(&node, ogeom_core::Tolerance::new_in(loose, T).unwrap())
+                                .unwrap();
+                        }
+                    }
+                }
+                let (a, b) = if swap {
+                    (&drum, &plate)
+                } else {
+                    (&plate, &drum)
+                };
+                let made = match name {
+                    "fuse" => ogeom_bool::fuse(&mut model, a, b, T),
+                    _ => ogeom_bool::cut(&mut model, a, b, T),
+                };
+                let disk = core::f64::consts::PI * r * r;
+                // Volume and vertices, edges and faces, in closed form.
+                let (want, counts) = if name == "fuse" {
+                    (disk + w - disk * w, [16, 22, 10])
+                } else {
+                    (disk * (1.0 - w), [8, 10, 6])
+                };
+                let case = format!("loose {loose:e}, both {both}, swapped {swap}: {name}");
+                let built = match made {
+                    Ok(built) => built.shape,
+                    Err(e) => {
+                        failed.push(format!("{case}: refused: {e}"));
+                        continue;
+                    }
+                };
+                let diagnosis = check(&model, &built, T).unwrap();
+                let got = volume_properties(&model, &built, Deflection::default(), T)
+                    .map_or(0.0, |p| p.mass);
+                let count = |kind| explore_unique(&model, &built, kind).map_or(0, |all| all.len());
+                let found = [
+                    count(ShapeType::Vertex),
+                    count(ShapeType::Edge),
+                    count(ShapeType::Face),
+                ];
+                if !diagnosis.is_valid() {
+                    failed.push(format!("{case}: invalid: {diagnosis}"));
+                    continue;
+                }
+                if (got - want).abs() > 1e-9 * want {
+                    failed.push(format!(
+                        "{case}: a volume of {got:.12e}, where {want:.12e} is exact"
+                    ));
+                }
+                if found != counts {
+                    failed.push(format!(
+                        "{case}: {found:?} vertices, edges and faces, where {counts:?} are exact"
+                    ));
+                }
+                let plate_states = if both { loose } else { T.confusion() };
+                let near = |v: f64, set: &[f64]| {
+                    set.iter()
+                        .map(|s| (v - s).abs())
+                        .fold(f64::INFINITY, f64::min)
+                };
+                for v in explore_unique(&model, &built, ShapeType::Vertex).unwrap() {
+                    let data = model.node(&v).unwrap().data().as_vertex().unwrap();
+                    let q = turned
+                        .frame
+                        .to_local(v.transform(model.datums()).unwrap().apply(data.point));
+                    let on_rim = ((q.x - 0.5).hypot(q.y - 0.5) - r).abs();
+                    let at_corner = near(q.x, &[0.0, 1.0]).max(near(q.y, &[0.0, 1.0]));
+                    let off = on_rim.min(at_corner).max(near(q.z, &[-0.5, 0.0, w, 0.5]));
+                    if off > T.confusion() {
+                        failed.push(format!(
+                            "{case}: a vertex at {q:?} stands {off:e} off the grid"
+                        ));
+                    }
+                    let on_drum_edge = near(q.z, &[-0.5, 0.5]) <= T.confusion()
+                        || q.distance(Point::new(0.75, 0.5, q.z)) <= T.confusion();
+                    let states = data.tolerance.get();
+                    if !on_drum_edge && states > plate_states + T.confusion() {
+                        failed.push(format!(
+                            "{case}: a vertex at {q:?} states {states:e}, past the plate's {plate_states:e}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Each operation on `a` and `b`, either first: a name and the result.
+fn every_operation(
+    model: &mut Model,
+    a: &Shape,
+    b: &Shape,
+) -> Vec<(String, Result<Shape, String>)> {
+    let mut out = Vec::new();
+    for swap in [false, true] {
+        let (x, y) = if swap { (b, a) } else { (a, b) };
+        for name in ["fuse", "common", "cut"] {
+            let made = match name {
+                "fuse" => ogeom_bool::fuse(model, x, y, T),
+                "common" => ogeom_bool::common(model, x, y, T),
+                _ => ogeom_bool::cut(model, x, y, T),
+            };
+            out.push((
+                format!("{name}, swapped {swap}"),
+                made.map(|b| b.shape).map_err(|e| e.to_string()),
+            ));
+        }
+    }
+    out
+}
+
+/// What is wrong with `built` against its closed form: validity, the
+/// volume `want` to `within`, the vertex, edge and face counts, and every
+/// vertex standing within the confusion of a point whose local
+/// coordinates (in `place`) each lie in `grid`.
+fn against_closed_form(
+    model: &Model,
+    built: &Shape,
+    place: &Placement,
+    (want, within): (f64, f64),
+    counts: [usize; 3],
+    grid: [&[f64]; 3],
+) -> Option<String> {
+    let diagnosis = check(model, built, T).unwrap();
+    if !diagnosis.is_valid() {
+        return Some(format!("invalid: {diagnosis}"));
+    }
+    let got = volume_properties(model, built, Deflection::default(), T).map_or(0.0, |p| p.mass);
+    if (got - want).abs() > within {
+        return Some(format!(
+            "a volume of {got:.12e}, where {want:.12e} is exact"
+        ));
+    }
+    let count = |kind| explore_unique(model, built, kind).map_or(0, |all| all.len());
+    let found = [
+        count(ShapeType::Vertex),
+        count(ShapeType::Edge),
+        count(ShapeType::Face),
+    ];
+    if found != counts {
+        return Some(format!(
+            "{found:?} vertices, edges and faces, where {counts:?} are exact"
+        ));
+    }
+    let near = |v: f64, set: &[f64]| {
+        set.iter()
+            .map(|s| (v - s).abs())
+            .fold(f64::INFINITY, f64::min)
+    };
+    for v in explore_unique(model, built, ShapeType::Vertex).unwrap() {
+        let data = model.node(&v).unwrap().data().as_vertex().unwrap();
+        let q = place
+            .frame
+            .to_local(v.transform(model.datums()).unwrap().apply(data.point));
+        let off = near(q.x, grid[0])
+            .max(near(q.y, grid[1]))
+            .max(near(q.z, grid[2]));
+        if off > T.confusion() {
+            return Some(format!("a vertex at {q:?} stands {off:e} off the grid"));
+        }
+    }
+    None
+}
+
+#[test]
+fn a_plate_and_a_box_through_it_keep_the_confusion_on_every_feature() {
+    // A plate `[0,1]^2 x [0,0.1]` and a box over `[0.25,0.75]^2` through
+    // it, nothing widened: each box edge crosses the plate's top and bottom
+    // 0.1 apart, on faces that meet nowhere, and each crossing is a vertex
+    // of its own. Every vertex, edge and face of every result states the
+    // confusion, as every feature of the inputs does.
+    let world = placements()
+        .into_iter()
+        .find(|p| p.name == "world")
+        .unwrap();
+    let mut model = Model::new();
+    let plate = world.block(&mut model, (0.0, 0.0, 0.0), (1.0, 1.0, 0.1));
+    let tool = world.block(&mut model, (0.25, 0.25, -0.5), (0.5, 0.5, 1.0));
+    let mut failed = Vec::new();
+    for (case, made) in every_operation(&mut model, &plate, &tool) {
+        let built = match made {
+            Ok(built) => built,
+            Err(e) => {
+                failed.push(format!("{case}: refused: {e}"));
+                continue;
+            }
+        };
+        for kind in [ShapeType::Vertex, ShapeType::Edge, ShapeType::Face] {
+            for node in explore_unique(&model, &built, kind).unwrap() {
+                let states = model.tolerance_of(&node).unwrap().map_or(0.0, |t| t.get());
+                if states > T.confusion() {
+                    failed.push(format!("{case}: a {kind:?} states {states:e}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn a_plate_through_a_box_either_of_spline_faces_is_exact_where_it_is_proven() {
+    // A unit box and a plate `[-0.5,1.5]^2` a micron thick through it at
+    // half its height, nothing widened, one of them made of spline faces.
+    // Each box edge crosses the plate's top and bottom a micron apart, on
+    // faces that meet nowhere, and the crossings stay two vertices only
+    // where each is proven farther from the other face than the faces
+    // state. A spline plate is proven so, turned too, and every operation
+    // is exact; turned and moved a million off, the rounding a patch's
+    // control points are read with there proves nothing, and the result is
+    // exact or refused by name. A spline box leaves the plate's planes to
+    // prove it: its less the plate and the fuse, either way, are exact at
+    // every placement. Each result is read by volume, by its vertices,
+    // edges and faces, and by where each vertex stands.
+    let w = 1e-6;
+    let mut failed = Vec::new();
+    for spline_plate in [false, true] {
+        for place in placements()
+            .into_iter()
+            .filter(|p| matches!(p.name, "world" | "turned" | "turned and far"))
+        {
+            let mut model = Model::new();
+            let unit = place.block(&mut model, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+            let plate = place.block(&mut model, (-0.5, -0.5, 0.5), (2.0, 2.0, w));
+            let (unit, plate) = if spline_plate {
+                (unit, to_nurbs(&mut model, &plate, T).unwrap().shape)
+            } else {
+                (to_nurbs(&mut model, &unit, T).unwrap().shape, plate)
+            };
+            // Moved off, the volume reads a few billionths off at a million.
+            let within: f64 = if place.far() { 1e-8 } else { 1e-9 };
+            let grid: [&[f64]; 3] = [
+                &[-0.5, 0.0, 1.0, 1.5],
+                &[-0.5, 0.0, 1.0, 1.5],
+                &[0.0, 0.5, 0.5 + w, 1.0],
+            ];
+            for (case, made) in every_operation(&mut model, &unit, &plate) {
+                let (want, counts) = match case.as_str() {
+                    c if c.starts_with("fuse") => (1.0 + 3.0 * w, [24, 36, 16]),
+                    c if c.starts_with("common") => (w, [8, 12, 6]),
+                    "cut, swapped false" => (1.0 - w, [16, 24, 12]),
+                    _ => (3.0 * w, [16, 24, 10]),
+                };
+                // With a spline box, the common and the plate less the box
+                // are left out: the plate's piece of each spline side face
+                // is a strip a micron wide on a patch, which the run folds.
+                let asked =
+                    spline_plate || case.starts_with("fuse") || case == "cut, swapped false";
+                if !asked {
+                    continue;
+                }
+                let name = format!(
+                    "{} plate, {}: {case}",
+                    if spline_plate { "spline" } else { "plane" },
+                    place.name
+                );
+                match made {
+                    Ok(built) => {
+                        if let Some(wrong) = against_closed_form(
+                            &model,
+                            &built,
+                            &place,
+                            (want, within.max(want * 1e-9)),
+                            counts,
+                            grid,
+                        ) {
+                            failed.push(format!("{name}: {wrong}"));
+                        }
+                    }
+                    Err(e) if spline_plate && place.far() && named(&e) => {}
+                    Err(e) => failed.push(format!("{name}: refused: {e}")),
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+#[ignore = "heavy"]
+fn a_loose_tool_through_a_plate_is_parted_by_it_at_every_width_and_placement() {
+    a_loose_tool_through_a_plate(
+        |_| true,
+        &[4e-7, 1e-6, 4e-6, 1e-5, 1e-4],
+        &[1e-5, 1e-4, 1e-3, 1e-2],
+    );
+}
+
 #[test]
 fn a_slot_beside_a_loose_edge_is_cut_or_refused() {
     // A slot 1e-5 wide through the top half of a unit block, one of whose
@@ -1260,8 +1763,8 @@ fn a_box_tilted_into_another_s_face_is_cut_out_or_refused_in_either_order() {
     // turned about its own bottom edge on y = 0.25 so that the far bottom
     // edge dips `w` into the block: the bottom face leans by `2 w` and the
     // two share a wedge 0.5 long, of volume `w / 8`, `w` thick at one end
-    // and nothing at the other. A dip of 4e-7 is still not cut out in
-    // some placements, in one order or the other.
+    // and nothing at the other. A dip of 4e-7 is refused by name, not cut
+    // out, in two placements, in one order or the other.
     let failed = every_way_in(
         placements(),
         &[4e-7, 1e-6, 4e-6, 1e-5, 1e-4],
@@ -1290,10 +1793,8 @@ fn a_box_tilted_into_another_s_face_is_cut_out_or_refused_in_either_order() {
                     Vec::new()
                 }
             }
-            ("turned", false) | ("a tenth", true) | ("ten times", _)
-                if name == "cut" && w < 1e-6 =>
-            {
-                vec![Known::Volume(if swap { 0.125 } else { 1.0 })]
+            ("turned", false) | ("a tenth", true) if name == "cut" && w < 1e-6 => {
+                vec![Known::Refused(UNBUILT)]
             }
             _ => Vec::new(),
         },

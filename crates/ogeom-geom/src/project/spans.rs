@@ -237,15 +237,24 @@ impl SpanBoxes {
     }
 
     /// Whether every point `spline` evaluates to over its domain lies
-    /// farther than `distance` from `target`, as the boxes of the control
-    /// points its spans read prove; `false` where they do not. `spline` is
-    /// the patch this was built from.
+    /// farther than `distance` from `target`, as the control points of its
+    /// pieces prove; `false` where they do not. `spline` is the patch this
+    /// was built from. With `halving` zero, the boxes of the control points
+    /// each span reads answer alone; otherwise a span they leave unproven
+    /// is halved, at most `halving` times in all.
     ///
     /// The evaluator finds a parameter's span among those of positive
     /// length, and the point it returns blends the control points that
     /// span reads with non-negative factors summing to one, a rational
-    /// patch's too, its weights positive; so the point lies in their box
-    /// but for rounding, which [`SpanBoxes::slack`] covers.
+    /// patch's too, its weights positive; so the point lies in their hull
+    /// but for rounding, which [`SpanBoxes::slack`] covers. A span whose
+    /// hull [`hull_gap`] does not prove far enough opens into its Bezier patch,
+    /// halved while it is not, each half's net holding it the same way.
+    /// Halving rounds by a unit in the last place per level at most, a few
+    /// dozen levels before the parametric tolerance, far inside the slack.
+    /// A corner within `distance` (a point of the patch), a piece halved
+    /// down to the parametric tolerance, or `halving` halvings, and nothing
+    /// is proven.
     ///
     /// A rational patch's evaluation at `tol` fails where the blended
     /// weight is within the confusion distance of zero. That weight blends
@@ -257,6 +266,7 @@ impl SpanBoxes {
         spline: &BSplineSurface,
         target: Point,
         distance: f64,
+        halving: usize,
         tol: Tolerances,
     ) -> bool {
         if self.light * (1.0 - 1e-9) <= tol.confusion() {
@@ -268,20 +278,62 @@ impl SpanBoxes {
         if !far.is_finite() {
             return false;
         }
+        let (p, q) = self.degree;
+        let mut open: Vec<Bezier> = Vec::new();
         for &((u, v), bounds) in &self.blocks {
             if bounds.gap(target) > far {
                 continue;
             }
             for i in u.0..u.1 {
                 for j in v.0..v.1 {
-                    if self
-                        .net_bounds(&patch, ((i, i + 1), (j, j + 1)))
-                        .gap(target)
-                        <= far
+                    let span = ((i, i + 1), (j, j + 1));
+                    if self.net_bounds(&patch, span).gap(target) > far
+                        || (halving > 0 && self.span_gap(&patch, span, target) > far)
                     {
+                        continue;
+                    }
+                    if halving == 0 {
                         return false;
                     }
+                    open.push(bezier_of(self, &patch, i as usize, j as usize));
                 }
+            }
+        }
+        let small = tol.parametric();
+        let mut opened = 0;
+        while let Some(piece) = open.pop() {
+            let points: SmallVec<[[f64; 3]; 16]> =
+                piece.net.iter().map(|h| patch.cartesian(*h)).collect();
+            if hull_gap(&points, q + 1, target) > far {
+                continue;
+            }
+            let last = points.len() - 1;
+            let near = [points[0], points[q], points[last - q], points[last]]
+                .iter()
+                .any(|&corner| {
+                    let off = sub(corner, target);
+                    dot(off, off).sqrt() <= far
+                });
+            let (u, v) = (piece.u, piece.v);
+            if near || opened >= halving || (u.1 - u.0 <= small && v.1 - v.0 <= small) {
+                return false;
+            }
+            opened += 1;
+            let (low, high) = split(&piece.net, (p, q), true);
+            let um = f64::midpoint(u.0, u.1);
+            let vm = f64::midpoint(v.0, v.1);
+            for (net, u) in [(low, (u.0, um)), (high, (um, u.1))] {
+                let (left, right) = split(&net, (p, q), false);
+                open.push(Bezier {
+                    net: left,
+                    u,
+                    v: (v.0, vm),
+                });
+                open.push(Bezier {
+                    net: right,
+                    u,
+                    v: (vm, v.1),
+                });
             }
         }
         true
@@ -505,36 +557,9 @@ impl Search<'_> {
         }
     }
 
-    /// Span `(a, b)` as a Bezier patch: each column of its control points
-    /// converted along `u`, then each row of the result along `v`.
+    /// Span `(a, b)` as a Bezier patch (see [`bezier_of`]).
     fn bezier(&self, a: usize, b: usize) -> Bezier {
-        let patch = &self.patch;
-        let (p, q) = patch.degree;
-        let (su, sv) = (
-            self.boxes.starts.0[a] as usize,
-            self.boxes.starts.1[b] as usize,
-        );
-        let (along_u, along_v) = (
-            blossom_ratios(patch.knots.0, p, su),
-            blossom_ratios(patch.knots.1, q, sv),
-        );
-        let mut net = Net::with_capacity((p + 1) * (q + 1));
-        for i in su - p..=su {
-            for j in sv - q..=sv {
-                net.push(patch.homogeneous(i, j));
-            }
-        }
-        for j in 0..=q {
-            to_bezier(&along_u, &mut net, p, |k| k * (q + 1) + j);
-        }
-        for i in 0..=p {
-            to_bezier(&along_v, &mut net, q, |k| i * (q + 1) + k);
-        }
-        Bezier {
-            net,
-            u: (patch.knots.0[su], patch.knots.0[su + 1]),
-            v: (patch.knots.1[sv], patch.knots.1[sv + 1]),
-        }
+        bezier_of(self.boxes, &self.patch, a, b)
     }
 
     /// Halve patch `k` both ways, unless it is already below the
@@ -598,6 +623,35 @@ impl Search<'_> {
             self.patches.push(bezier);
             self.push(bound, Item::Bezier(k));
         }
+    }
+}
+
+/// Span `(a, b)` of `patch`, whose spans `boxes` holds, as a Bezier patch:
+/// each column of its control points converted along `u`, then each row
+/// of the result along `v`.
+fn bezier_of(boxes: &SpanBoxes, patch: &Patch<'_>, a: usize, b: usize) -> Bezier {
+    let (p, q) = patch.degree;
+    let (su, sv) = (boxes.starts.0[a] as usize, boxes.starts.1[b] as usize);
+    let (along_u, along_v) = (
+        blossom_ratios(patch.knots.0, p, su),
+        blossom_ratios(patch.knots.1, q, sv),
+    );
+    let mut net = Net::with_capacity((p + 1) * (q + 1));
+    for i in su - p..=su {
+        for j in sv - q..=sv {
+            net.push(patch.homogeneous(i, j));
+        }
+    }
+    for j in 0..=q {
+        to_bezier(&along_u, &mut net, p, |k| k * (q + 1) + j);
+    }
+    for i in 0..=p {
+        to_bezier(&along_v, &mut net, q, |k| i * (q + 1) + k);
+    }
+    Bezier {
+        net,
+        u: (patch.knots.0[su], patch.knots.0[su + 1]),
+        v: (patch.knots.1[sv], patch.knots.1[sv + 1]),
     }
 }
 

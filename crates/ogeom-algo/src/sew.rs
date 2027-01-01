@@ -596,6 +596,28 @@ pub fn sew_around_within(
     gap: f64,
     tol: Tolerances,
 ) -> OgeomResult<Sewn> {
+    sew_around_kept_apart(model, faces, settled, gap, &|_, _| false, tol)
+}
+
+/// Sew faces as [`sew_around_within`] does, never joining two vertices
+/// `apart` names, nor taking two edges for one where that would join them.
+///
+/// `apart` is asked of two vertex nodes the faces hold, the order
+/// unspecified. It tells the sewing what the faces' maker knows and the
+/// vertices' tolerances do not: two corners a hair apart, each within the
+/// other's tolerance, that stand on faces apart.
+///
+/// # Errors
+///
+/// As [`sew_around_within`].
+pub fn sew_around_kept_apart(
+    model: &mut Model,
+    faces: &[Shape],
+    settled: &[bool],
+    gap: f64,
+    apart: KeptApart<'_>,
+    tol: Tolerances,
+) -> OgeomResult<Sewn> {
     if !(gap.is_finite() && gap >= 0.0) {
         ogeom_bail!(
             Construction,
@@ -612,11 +634,11 @@ pub fn sew_around_within(
     }
     check_faces(model, faces)?;
     model.begin_operation();
-    if let Some(sewn) = sew_faces(model, faces, settled, gap, false, tol)? {
+    if let Some(sewn) = sew_faces(model, faces, settled, gap, false, apart, tol)? {
         return Ok(sewn);
     }
     let none = vec![false; faces.len()];
-    match sew_faces(model, faces, &none, gap, false, tol)? {
+    match sew_faces(model, faces, &none, gap, false, apart, tol)? {
         Some(sewn) => Ok(sewn),
         None => ogeom_bail!(
             Construction,
@@ -624,6 +646,10 @@ pub fn sew_around_within(
         ),
     }
 }
+
+/// Which two vertex nodes a sewing must keep apart; see
+/// [`sew_around_kept_apart`].
+pub type KeptApart<'a> = &'a (dyn Fn(TShapeId, TShapeId) -> bool + Sync);
 
 fn check_faces(model: &Model, faces: &[Shape]) -> OgeomResult<()> {
     if faces.is_empty() {
@@ -652,7 +678,7 @@ fn sew_with(
     let given = faces;
     let faces = model.unshare_each(given)?.shapes;
     let none = vec![false; faces.len()];
-    let Some(mut sewn) = sew_faces(model, &faces, &none, gap, measured, tol)? else {
+    let Some(mut sewn) = sew_faces(model, &faces, &none, gap, measured, &|_, _| false, tol)? else {
         ogeom_bail!(
             Construction,
             "sewing with no face settled moved a settled face"
@@ -679,10 +705,11 @@ fn sew_faces(
     settled: &[bool],
     gap: f64,
     measured: bool,
+    apart: KeptApart<'_>,
     tol: Tolerances,
 ) -> OgeomResult<Option<Sewn>> {
     if let Some(at) = one_placement(model, all)? {
-        return sew_where_stored(model, all, settled, gap, measured, &at, tol);
+        return sew_where_stored(model, all, settled, gap, measured, apart, &at, tol);
     }
     let reach = gap.max(tol.confusion());
     let originals: Vec<Shape> = all
@@ -743,7 +770,7 @@ fn sew_faces(
     // mixture is reported to have a gap, because it has one: `is_same_position`
     // asks whether one node appears at two placements, which is the right
     // question and not this one.
-    let mut vertices = merge_vertices(model, faces, &instance, reach, tol)?;
+    let mut vertices = merge_vertices(model, faces, &instance, reach, apart, tol)?;
     // Two edges decided to be one must end on the same vertices, or the
     // faces that bounded the dropped one keep its neighbours ending where
     // the dropped one did, and their wires open. Twins whose ends are still
@@ -791,6 +818,7 @@ fn sew_faces(
             .map(|(id, _)| of_instance.get(id).copied().unwrap_or(0))
             .collect();
         let starts = StartBins::new(&catalogue, instances, tol);
+        let groups = Groups::of(&vertices);
         for i in 0..catalogue.len() {
             if merged.contains_key(&catalogue[i].0) {
                 continue;
@@ -804,6 +832,16 @@ fn sew_faces(
                 let Some(flipped) = catalogue[i].1.same_as(&catalogue[j].1, tol)? else {
                     continue;
                 };
+                if twins_kept_apart(
+                    model,
+                    catalogue[i].0,
+                    catalogue[j].0,
+                    flipped,
+                    &groups,
+                    apart,
+                ) {
+                    continue;
+                }
                 // The survivor answers for both descriptions of the edge,
                 // and its vertices must reach the twin's ends: two fingerprints
                 // that matched within their stated widths may still disagree by
@@ -1140,12 +1178,17 @@ fn common_place(model: &Model, faces: &[Shape]) -> OgeomResult<Option<Place>> {
 /// baked, and every face comes back under `at`, its surface and its trims
 /// as they were. A scale is not taken this way: tolerances are stated in
 /// the stored frame and read as distances where the shape stands.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the sewing's inputs and the placement"
+)]
 fn sew_where_stored(
     model: &mut Model,
     all: &[Shape],
     settled: &[bool],
     gap: f64,
     measured: bool,
+    apart: KeptApart<'_>,
     at: &Location,
     tol: Tolerances,
 ) -> OgeomResult<Option<Sewn>> {
@@ -1153,7 +1196,7 @@ fn sew_where_stored(
         .iter()
         .map(|face| Shape::new(face.node(), Location::identity(), face.orientation()))
         .collect();
-    let Some(sewn) = sew_faces(model, &stored, settled, gap, measured, tol)? else {
+    let Some(sewn) = sew_faces(model, &stored, settled, gap, measured, apart, tol)? else {
         return Ok(None);
     };
     let place = |shape: &Shape| shape.moved(at);
@@ -1692,6 +1735,7 @@ fn merge_vertices(
     faces: &[Shape],
     instance: &impl Fn(TShapeId) -> usize,
     reach: f64,
+    apart: KeptApart<'_>,
     tol: Tolerances,
 ) -> OgeomResult<FastMap<TShapeId, TShapeId>> {
     let tolerance_of = |model: &Model, vertex: &Shape| {
@@ -1718,6 +1762,9 @@ fn merge_vertices(
     let mut index_of: FastMap<TShapeId, usize> = FastMap::default();
     let mut widest = reach;
     let mut out = FastMap::default();
+    // Each survivor's vertices, itself first: a vertex joins a survivor
+    // only where none of them is kept apart from it.
+    let mut members: FastMap<TShapeId, Vec<TShapeId>> = FastMap::default();
     for face in faces {
         for vertex in explore_unique(model, face, ShapeType::Vertex)? {
             if index_of.contains_key(&vertex.node()) {
@@ -1731,17 +1778,34 @@ fn merge_vertices(
             // vertex that recorded a welded gap reaches that far, and
             // merging by raw confusion would leave its twin standing a
             // recorded-but-ignored distance away.
-            let meets =
+            let node = vertex.node();
+            let within =
                 |(_, p, w): &&(TShapeId, Point, f64)| p.distance(at) <= reach.max(*w).max(own);
+            let allowed = |(kept, _, _): &&(TShapeId, Point, f64)| {
+                members
+                    .get(kept)
+                    .map_or(&[*kept][..], Vec::as_slice)
+                    .iter()
+                    .all(|&m| !apart(m, node))
+            };
             let grid = bins.entry(of).or_insert_with(|| Bins::new(loosest));
-            let hit = match grid.near(at, widest.max(own)) {
-                Some(near) => near.into_iter().map(|i| &seen[i]).find(meets),
-                None => kept_of
-                    .get(&of)
-                    .into_iter()
-                    .flatten()
-                    .map(|&i| &seen[i])
-                    .find(meets),
+            let near = grid.near(at, widest.max(own));
+            let pool: &[usize] = match &near {
+                Some(near) => near,
+                None => kept_of.get(&of).map_or(&[][..], Vec::as_slice),
+            };
+            let in_reach = || pool.iter().map(|&i| &seen[i]).filter(within);
+            // The first survivor in reach, as with nothing kept apart; where
+            // that one is kept apart from the vertex, the nearest allowed,
+            // whatever order the survivors were met in.
+            let hit = match in_reach().next() {
+                Some(first) if allowed(&first) => Some(first),
+                None => None,
+                Some(_) => in_reach().filter(|c| allowed(c)).min_by(|x, y| {
+                    x.1.distance(at)
+                        .total_cmp(&y.1.distance(at))
+                        .then(x.0.cmp(&y.0))
+                }),
             }
             .map(|(kept, p, w)| (*kept, *p, *w));
             match hit {
@@ -1761,6 +1825,7 @@ fn merge_vertices(
                         widest = widest.max(entry.2);
                     }
                     out.insert(vertex.node(), kept);
+                    members.entry(kept).or_insert_with(|| vec![kept]).push(node);
                 }
                 None => {
                     grid.insert(at, seen.len());
@@ -1773,6 +1838,60 @@ fn merge_vertices(
         }
     }
     Ok(out)
+}
+
+/// The vertices each survivor of [`merge_vertices`] and [`join_vertex`]
+/// stands for, itself among them.
+struct Groups(FastMap<TShapeId, Vec<TShapeId>>);
+
+impl Groups {
+    fn of(vertices: &FastMap<TShapeId, TShapeId>) -> Self {
+        let mut groups: FastMap<TShapeId, Vec<TShapeId>> = FastMap::default();
+        for (&gone, &keep) in vertices {
+            if gone != keep {
+                groups.entry(keep).or_insert_with(|| vec![keep]).push(gone);
+            }
+        }
+        Self(groups)
+    }
+
+    fn members(&self, survivor: TShapeId) -> Vec<TShapeId> {
+        self.0
+            .get(&survivor)
+            .cloned()
+            .unwrap_or_else(|| vec![survivor])
+    }
+}
+
+/// Whether taking `dropped` for `kept` would join two vertices kept apart:
+/// the edges' matched ends are still two vertices, and joining them is
+/// what the twins would ask next.
+fn twins_kept_apart(
+    model: &Model,
+    kept: TShapeId,
+    dropped: TShapeId,
+    flipped: bool,
+    groups: &Groups,
+    apart: KeptApart<'_>,
+) -> bool {
+    let ends = |id: TShapeId| -> Option<(TShapeId, TShapeId)> {
+        let children = model.node_by_id(id)?.children();
+        Some((children.first()?.node(), children.last()?.node()))
+    };
+    let (Some((d0, d1)), Some((k0, k1))) = (ends(dropped), ends(kept)) else {
+        return false;
+    };
+    let matched = if flipped {
+        [(d0, k1), (d1, k0)]
+    } else {
+        [(d0, k0), (d1, k1)]
+    };
+    matched.into_iter().any(|(d, k)| {
+        d != k && {
+            let (of_d, of_k) = (groups.members(d), groups.members(k));
+            of_d.iter().any(|&x| of_k.iter().any(|&y| apart(x, y)))
+        }
+    })
 }
 
 /// The vertex pairs twin edges end on that are not yet one vertex: the

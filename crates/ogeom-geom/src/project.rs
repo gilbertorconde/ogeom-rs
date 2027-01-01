@@ -613,7 +613,29 @@ impl SurfaceSeeds {
     ) -> bool {
         match (&self.spans, surface) {
             (Some(spans), SurfaceGeometry::BSpline(spline)) => {
-                spans.farther_than(spline, target, distance, tol)
+                spans.farther_than(spline, target, distance, 0, tol)
+            }
+            _ => false,
+        }
+    }
+
+    /// [`SurfaceSeeds::farther_than`], where the control points of a knot
+    /// span prove nothing, halving its Bezier patch until each piece's
+    /// control points prove it, a corner (a point of the patch) stands
+    /// within `distance`, a piece is within the parametric tolerance, or
+    /// it has halved `halving` times, in which three it is `false`.
+    #[must_use]
+    pub fn farther_than_halving(
+        &self,
+        surface: &SurfaceGeometry,
+        target: Point,
+        distance: f64,
+        halving: usize,
+        tol: Tolerances,
+    ) -> bool {
+        match (&self.spans, surface) {
+            (Some(spans), SurfaceGeometry::BSpline(spline)) => {
+                spans.farther_than(spline, target, distance, halving, tol)
             }
             _ => false,
         }
@@ -1127,6 +1149,48 @@ mod tests {
                 }
             }
             assert!(closed > 0, "{:?} never took a closed form", surface.kind());
+        }
+    }
+
+    /// A bicubic patch lying in a plane turned off every axis, its net
+    /// wavy within the plane and its weights uneven, and a point set off
+    /// the patch's middle along the plane's normal: the patch is nowhere
+    /// nearer the point than that, and at its foot exactly that far. The
+    /// halved control points prove the point farther than nine tenths of
+    /// that and never farther than eleven tenths, at a micron near the
+    /// origin; a million off on every axis the rounding its control points
+    /// are read with proves nothing at a micron, and a millimetre off is
+    /// still proven.
+    #[test]
+    fn halved_control_points_prove_a_point_off_a_turned_flat_patch() {
+        let n = ogeom_math::Vector::new(1.0, 2.0, 3.0)
+            .normalized(T)
+            .unwrap();
+        let e1 = ogeom_math::Vector::new(2.0, -1.0, 0.0)
+            .normalized(T)
+            .unwrap();
+        let e2 = n.cross(e1);
+        for (origin, off, proven) in [
+            (Point::new(0.3, -0.2, 0.1), 1e-6, true),
+            (Point::new(1e6, 1e6, 1e6), 1e-6, false),
+            (Point::new(1e6, 1e6, 1e6), 1.0, true),
+        ] {
+            let surface = patch((3, 3), None, (5, 5), |s, t| {
+                let (a, b) = (s + 0.05 * (7.0 * t).sin(), t + 0.05 * (5.0 * s).cos());
+                (origin + e1 * a + e2 * b, 1.0 + 0.3 * s * t)
+            });
+            let foot = surface.point_at(0.5, 0.5, T).unwrap();
+            let target = foot + n * off;
+            let spans = SurfaceSeeds::spans_of(&surface).unwrap();
+            assert_eq!(
+                spans.farther_than_halving(&surface, target, 0.9 * off, 256, T),
+                proven,
+                "{off} off at {origin:?}"
+            );
+            assert!(
+                !spans.farther_than_halving(&surface, target, 1.1 * off, 256, T),
+                "{off} off at {origin:?}"
+            );
         }
     }
 

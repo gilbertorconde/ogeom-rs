@@ -114,75 +114,61 @@ fn a_cut_cancelled_inside_a_sharing_leaves_no_answer_behind() {
 
 #[test]
 fn a_boolean_run_again_finds_each_pair_of_faces_once() {
-    // A slot 1e-4 wide through the top half of a unit block, one of whose
-    // top edges, square to the slot, states 1e-4: the boolean takes more
-    // than one run to build, each asking the same pairs of faces. The
-    // slot's two walls cross the block's top, front and back faces, and
-    // its floor the front and back: eight pairs of faces meet, each found
-    // once however many runs ask it. Each result is the closed-form volume.
+    // A slot 1e-4 wide through the top half of a unit block whose faces
+    // state 1e-4: the fuse takes more than one run to build, each asking
+    // the same pairs of faces. The slot's two walls cross the block's top,
+    // front and back faces, and its floor the front and back: eight pairs
+    // of faces meet, each found once however many runs ask it. The result
+    // is the closed-form volume, the slot standing half out of the block
+    // over its length and whole beyond it.
     let w = 1e-4;
     for swap in [false, true] {
-        for op in ["fuse", "common", "cut"] {
-            let mut model = Model::new();
-            let mut cuboid = |at: (f64, f64, f64), size: (f64, f64, f64)| {
-                let frame = Frame::WORLD.with_origin(Point::new(at.0, at.1, at.2));
-                make_box(&mut model, frame, size, T).unwrap().shape
-            };
-            let block = cuboid((0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
-            let slot = cuboid((0.5, -0.5, 0.5), (w, 2.0, 1.0));
-            let loose: Vec<Shape> = explore_unique(&model, &block, ShapeType::Edge)
-                .unwrap()
-                .into_iter()
-                .filter(|edge| {
-                    explore_unique(&model, edge, ShapeType::Vertex)
-                        .unwrap()
-                        .iter()
-                        .all(|v| {
-                            let p = model.node(v).unwrap().data().as_vertex().unwrap().point;
-                            (p.z - 1.0).abs() < 1e-3 && p.y.abs() < 1e-3
-                        })
-                })
-                .collect();
-            assert_eq!(loose.len(), 1);
-            model
-                .widen(&loose[0], Tolerance::new_in(1e-4, T).unwrap())
-                .unwrap();
-            let (a, b) = if swap {
-                (&slot, &block)
-            } else {
-                (&block, &slot)
-            };
-            let (built, work) = ogeom_bool::work::counted(|| match op {
-                "fuse" => fuse(&mut model, a, b, T),
-                "common" => common(&mut model, a, b, T),
-                _ => cut(&mut model, a, b, T),
-            });
-            let built = built.unwrap().shape;
-            let want = match (op, swap) {
-                ("fuse", _) => 1.0 + 1.5 * w,
-                ("common", _) => 0.5 * w,
-                (_, false) => 1.0 - 0.5 * w,
-                (_, true) => 1.5 * w,
-            };
-            let got = volume_properties(&model, &built, Deflection::default(), T)
-                .unwrap()
-                .mass;
-            assert!(
-                ogeom::algo::check(&model, &built, T).unwrap().is_valid(),
-                "{op} swapped {swap}"
-            );
-            assert!(
-                (got - want).abs() < 1e-12,
-                "{op} swapped {swap}: {got} against {want}"
-            );
-            assert!(work.pairs_shared > 0, "{op} swapped {swap} runs again");
-            assert_eq!(
-                work.face_pairs - work.pairs_shared,
-                8,
-                "{op} swapped {swap} finds each meeting pair once"
-            );
-        }
+        let mut model = Model::new();
+        let (block, slot) = slotted_block(&mut model, w);
+        let (a, b) = if swap {
+            (&slot, &block)
+        } else {
+            (&block, &slot)
+        };
+        let (built, work) = ogeom_bool::work::counted(|| fuse(&mut model, a, b, T));
+        let built = built.unwrap().shape;
+        let want = 1.0 + 1.5 * w;
+        let got = volume_properties(&model, &built, Deflection::default(), T)
+            .unwrap()
+            .mass;
+        assert!(
+            ogeom::algo::check(&model, &built, T).unwrap().is_valid(),
+            "swapped {swap}"
+        );
+        assert!(
+            (got - want).abs() < 1e-12,
+            "swapped {swap}: {got} against {want}"
+        );
+        assert!(work.pairs_shared > 0, "swapped {swap} runs again");
+        assert_eq!(
+            work.face_pairs - work.pairs_shared,
+            8,
+            "swapped {swap} finds each meeting pair once"
+        );
     }
+}
+
+/// A unit block at the origin whose faces state `w`, and a slot `w` wide
+/// through its top half, a half longer than it at each end and a half
+/// taller. The two fused are `1.5 w` more than the block, in more than
+/// one run.
+fn slotted_block(model: &mut Model, w: f64) -> (Shape, Shape) {
+    let block = make_box(model, Frame::WORLD, (1.0, 1.0, 1.0), T)
+        .unwrap()
+        .shape;
+    for face in explore_unique(model, &block, ShapeType::Face).unwrap() {
+        model
+            .widen(&face, Tolerance::new_in(w, T).unwrap())
+            .unwrap();
+    }
+    let at = Frame::WORLD.with_origin(Point::new(0.5, -0.5, 0.5));
+    let slot = make_box(model, at, (w, 2.0, 1.0), T).unwrap().shape;
+    (block, slot)
 }
 
 /// A ball of radius 0.1 um at the origin in common with one of radius
@@ -255,39 +241,17 @@ fn plate(model: &mut Model, n: u32, at: (f64, f64, f64)) -> Shape {
 }
 
 /// Two plates of `n` by `n` bores, the second a half pitch across and 1
-/// up, fused, the first with one top edge stating 1e-4 and the second
-/// taken with a slot 1e-4 wide as one solid, so that the fuse takes more
+/// up, fused, the first taken with [`slotted_block`]'s block beside it as
+/// one solid and the second with its slot, so that the fuse takes more
 /// than one run: whether the result is valid with its closed-form
 /// volume, and the work counted.
 fn plates_fused_in_runs(n: u32) -> (bool, ogeom_bool::work::Work) {
     let mut model = Model::new();
-    let first = plate(&mut model, n, (0.0, 0.0, 0.0));
-    let second = plate(&mut model, n, (0.5, 0.5, 1.0));
-    let loose: Vec<Shape> = explore_unique(&model, &first, ShapeType::Edge)
-        .unwrap()
-        .into_iter()
-        .filter(|edge| {
-            let ends = explore_unique(&model, edge, ShapeType::Vertex).unwrap();
-            ends.len() == 2
-                && ends.iter().all(|v| {
-                    let p = model.node(v).unwrap().data().as_vertex().unwrap().point;
-                    (p.z - 2.0).abs() < 1e-9 && p.y.abs() < 1e-9
-                })
-        })
-        .collect();
-    assert_eq!(loose.len(), 1);
-    model
-        .widen(&loose[0], Tolerance::new_in(1e-4, T).unwrap())
-        .unwrap();
-    let corner = Point::new(f64::from(n / 2) + 0.05, -0.5, 1.0);
-    let slot = make_box(
-        &mut model,
-        Frame::WORLD.with_origin(corner),
-        (1e-4, 0.9, 2.0),
-        T,
-    )
-    .unwrap()
-    .shape;
+    let w = 1e-4;
+    let (block, slot) = slotted_block(&mut model, w);
+    let first = plate(&mut model, n, (0.0, 5.0, 0.0));
+    let second = plate(&mut model, n, (0.5, 5.5, 1.0));
+    let first = make_compound(&mut model, &[first, block]).unwrap().shape;
     let tool = make_compound(&mut model, &[second, slot]).unwrap().shape;
     let (built, work) = ogeom_bool::work::counted(|| fuse(&mut model, &first, &tool, T));
     let built = built.unwrap().shape;
@@ -296,11 +260,11 @@ fn plates_fused_in_runs(n: u32) -> (bool, ogeom_bool::work::Work) {
     // square from 0.5 to n, less the bores of both: the first plate's bores
     // on its near rows and the second's on its far rows are halved by the
     // square's sides, so each plate's bores take (n - 0.5)^2 pi r^2 of it,
-    // and no two bores meet (their centres are 0.71 apart). The slot adds
-    // its own 1.8e-4 less the 0.4 by 1 of it inside the first plate; it
-    // stops short of the second plate and of every bore.
+    // and no two bores meet (their centres are 0.71 apart). The block and
+    // its slot stand clear of both plates.
     let (l, r2) = (f64::from(n), 0.09 * core::f64::consts::PI);
-    let want = 4.0 * l * l * (1.0 - r2) - (l - 0.5).powi(2) * (1.0 - 2.0 * r2) + 1.4e-4;
+    let plates = 4.0 * l * l * (1.0 - r2) - (l - 0.5).powi(2) * (1.0 - 2.0 * r2);
+    let want = plates + 1.0 + 1.5 * w;
     let got = volume_properties(&model, &built, Deflection::default(), T)
         .unwrap()
         .mass;

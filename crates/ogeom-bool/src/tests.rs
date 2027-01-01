@@ -811,7 +811,7 @@ fn a_graze_s_crossings_are_one_junction_however_tightly_fitted() {
             })
             .collect();
         let clusters =
-            cluster_paves(&curve, crange, 1e-7, &paves, Some(&off_drill), &[], T).unwrap();
+            cluster_paves(&curve, crange, 1e-7, &paves, Some(&off_drill), &[], None, T).unwrap();
         assert_eq!(clusters.len(), 1, "honesty {honesty}: {clusters:?}");
         assert!(clusters[0].at.x.abs() < half, "{clusters:?}");
     }
@@ -955,12 +955,12 @@ fn a_loose_edge_s_crossings_join_across_their_spread_and_no_further() {
         spread,
     };
     let two = [pave(1.0, 0.03), pave(1.05, 0.03)];
-    let clusters = cluster_paves(&curve, crange, 0.0096, &two, None, &[], T).unwrap();
+    let clusters = cluster_paves(&curve, crange, 0.0096, &two, None, &[], None, T).unwrap();
     assert_eq!(clusters.len(), 1, "{clusters:?}");
     assert!((clusters[0].span - 0.05).abs() < 1e-9, "{clusters:?}");
     let tight = [pave(1.0, 0.0), pave(1.05, 0.0)];
     assert_eq!(
-        cluster_paves(&curve, crange, 0.0096, &tight, None, &[], T)
+        cluster_paves(&curve, crange, 0.0096, &tight, None, &[], None, T)
             .unwrap()
             .len(),
         2
@@ -968,7 +968,7 @@ fn a_loose_edge_s_crossings_join_across_their_spread_and_no_further() {
     let run: Vec<Pave> = (0..8)
         .map(|k| pave(0.5 + 0.05 * f64::from(k), 0.03))
         .collect();
-    let clusters = cluster_paves(&curve, crange, 0.0096, &run, None, &[], T).unwrap();
+    let clusters = cluster_paves(&curve, crange, 0.0096, &run, None, &[], None, T).unwrap();
     assert!(clusters.len() > 1, "{clusters:?}");
     for c in &clusters {
         assert!(c.span <= 0.06 + 1e-9, "{clusters:?}");
@@ -2670,4 +2670,59 @@ fn a_split_piece_s_half_crossing_the_seam_keeps_its_folded_place() {
         continuation_shift(&dipping, end, spans, &trim, T),
         (0.0, 0.0)
     );
+}
+
+/// A box inside a tight unit box but for its top, `poke` above the unit
+/// box's top face, its faces widened to `loose`: its top vertices stand
+/// `poke` off that face, square over its inside, and every other vertex
+/// inside the unit box. `size` scales both boxes about the origin.
+fn poking_through_the_top(size: f64, poke: f64, loose: f64) -> (Model, Shape, Shape) {
+    let mut model = Model::new();
+    let outer = make_box(&mut model, Frame::WORLD, (size, size, size), T)
+        .unwrap()
+        .shape;
+    let at = Frame::new(
+        Point::new(0.25 * size, 0.25 * size, 0.25 * size),
+        Direction::Z,
+        Direction::X,
+        T,
+    )
+    .unwrap();
+    let inner = make_box(
+        &mut model,
+        at,
+        (0.5 * size, 0.5 * size, 0.75 * size + poke),
+        T,
+    )
+    .unwrap()
+    .shape;
+    for face in explore_unique(&model, &inner, ShapeType::Face).unwrap() {
+        model
+            .widen(&face, ogeom_core::Tolerance::new_in(loose, T).unwrap())
+            .unwrap();
+    }
+    (model, inner, outer)
+}
+
+/// A vertex that stands off the other solid's face by less than the
+/// loosest tolerance the two solids' faces state, summed, does not stand
+/// out of it: a layer that thin may go. The top vertices of a box whose
+/// faces state 1e-3 stand 1e-5 over a tight unit box's top, and those of
+/// one whose faces state 1e-2 stand 2e-3 over a box a hundredth the size,
+/// farther off its top face than the chord and the hundredth of its
+/// diagonal that face's box was grown by. Both stand within what they are
+/// read at of that face, by the distance of a point over a plane. A box
+/// standing 2e-3 over the unit box's top, its faces stating 1e-3, stands
+/// out: farther off than that.
+#[test]
+fn a_vertex_within_what_it_states_of_the_other_s_face_does_not_stand_out() {
+    for (size, poke, loose) in [(1.0, 1e-5, 1e-3), (0.01, 2e-3, 1e-2)] {
+        let (model, inner, outer) = poking_through_the_top(size, poke, loose);
+        assert!(
+            !stands_out(&model, &inner, &outer, T).unwrap(),
+            "{poke} over a box {size} across, its faces stating {loose}"
+        );
+    }
+    let (model, inner, outer) = poking_through_the_top(1.0, 2e-3, 1e-3);
+    assert!(stands_out(&model, &inner, &outer, T).unwrap());
 }
