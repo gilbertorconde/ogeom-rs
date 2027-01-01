@@ -1162,8 +1162,8 @@ pub fn open_chart_ring_held(
     }
     collapse_close_points(&mut ring, &mut anchors, tol.confusion());
     let reach = chart_reach(&ring);
-    merge_near_duplicates(&mut ring, &mut anchors, reach, tol.confusion());
-    remove_spikes(&mut ring, &mut anchors, reach, tol.confusion());
+    merge_near_duplicates(&mut ring, &mut anchors, reach, tol.confusion())?;
+    remove_spikes(&mut ring, &mut anchors, reach, tol.confusion())?;
     if ring.len() < 3 || anchors.len() < 3 || (!largest && is_slit(model, wire, &anchors, tol)?) {
         return Ok(Ok(None));
     }

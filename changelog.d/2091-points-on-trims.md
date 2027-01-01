@@ -1,0 +1,3 @@
+- **Fixed: a fillet over a face whose corner another edge ends on ran past 15 minutes and ignored a cancel (#2091).**
+  - Healing after a removed face asks which side of a trim a point of a surviving edge falls on, and drew the trim with finer and finer chords until the point stood clear of it. A point on the trim itself never does: the trim was drawn down to chords of 1e-9, hundreds of thousands of points on a spline, or refused where the segment ceiling came first. The edges' own pcurves are now asked before the trim is drawn finer, and a point within the face's tolerance of one is on the trim.
+  - Drawing an edge or a face's rings now stops where the active watch is cancelled, inside each refinement and clean-up of the points.

@@ -206,7 +206,7 @@ pub(super) fn boundary_ring(
                             (geometry, chart_placement),
                             along,
                             tol,
-                        );
+                        )?;
                         met &= chart_met.met();
                         short.join(chart_met);
                         refined
@@ -388,7 +388,7 @@ pub(super) fn boundary_ring(
                         (geometry, chart_placement),
                         along,
                         tol,
-                    );
+                    )?;
                     met &= chart_met.met();
                     short.join(chart_met);
                     refined
@@ -1047,7 +1047,8 @@ pub(crate) fn edge_polyline(
     local.max_edge = None;
     let (mut line, mut stops) =
         crate::discretize::discretize_stopped(geometry, *range, local, tol)?;
-    let (parameters, chart_stops) = refine_in_every_chart(model, data, line.parameters, local, tol);
+    let (parameters, chart_stops) =
+        refine_in_every_chart(model, data, line.parameters, local, tol)?;
     stops.join(chart_stops);
     if parameters.len() != line.points.len() {
         line.points = parameters
@@ -1155,6 +1156,10 @@ fn to_pcurve_parameter(u: f64, data: &ogeom_topo::EdgeData, pcurve_range: (f64, 
 /// sample parameter onto the pcurve, an affine map. Distances are read
 /// through `placement`, the frame `deflection` is stated in: a similarity,
 /// so the chart's spatial reading scales by its factor.
+///
+/// # Errors
+///
+/// [`Cancelled`](ogeom_core::OgeomError::Cancelled) if the active watch is.
 fn refine_in_chart(
     parameters: Vec<f64>,
     to_pcurve: impl Fn(f64) -> f64,
@@ -1162,11 +1167,11 @@ fn refine_in_chart(
     (surface, placement): (&SurfaceGeometry, &ogeom_math::Transform),
     deflection: Deflection,
     tol: Tolerances,
-) -> (Vec<f64>, Shortfalls) {
+) -> OgeomResult<(Vec<f64>, Shortfalls)> {
     use ogeom_geom::span_hull::{ChartScales, Verdict, planar_break, planar_within};
     let mut short = Shortfalls::default();
     if crate::discretize::is_straight_planar(pcurve) || parameters.len() < 2 {
-        return (parameters, short);
+        return Ok((parameters, short));
     }
     let at = |t: f64| pcurve.point_at(to_pcurve(t), tol).ok();
     let scale = placement.scale_factor().abs();
@@ -1214,6 +1219,7 @@ fn refine_in_chart(
     let ceiling = deflection.max_segments.max(parameters.len());
     let mut i = 0;
     while i + 1 < parameters.len() {
+        ogeom_core::progress::checkpoint()?;
         let (a, b) = (parameters[i], parameters[i + 1]);
         let split = match planar_within(
             pcurve,
@@ -1260,11 +1266,11 @@ fn refine_in_chart(
         }
         if parameters.len() > ceiling {
             short.ceiling = true;
-            return (parameters, short);
+            return Ok((parameters, short));
         }
         parameters.insert(i + 1, mid);
     }
-    (parameters, short)
+    Ok((parameters, short))
 }
 
 /// An edge's sample `parameters` refined until, on every curved surface
@@ -1281,13 +1287,17 @@ fn refine_in_chart(
 /// every face bounding it draws the same points. A plane's chart is its
 /// space and is not asked. The flag is false where `max_segments` stopped
 /// a refinement short.
+///
+/// # Errors
+///
+/// [`Cancelled`](ogeom_core::OgeomError::Cancelled) if the active watch is.
 fn refine_in_every_chart(
     model: &Model,
     data: &ogeom_topo::EdgeData,
     parameters: Vec<f64>,
     deflection: Deflection,
     tol: Tolerances,
-) -> (Vec<f64>, crate::discretize::Stops) {
+) -> OgeomResult<(Vec<f64>, crate::discretize::Stops)> {
     use crate::discretize::Stops;
     use ogeom_geom::Surface as _;
     let charts: Vec<(&ogeom_geom::PlanarCurve, &SurfaceGeometry, (f64, f64))> = data
@@ -1340,6 +1350,7 @@ fn refine_in_every_chart(
             };
             let mut i = 0;
             while i + 1 < parameters.len() {
+                ogeom_core::progress::checkpoint()?;
                 let (a, b) = (parameters[i], parameters[i + 1]);
                 let mid = f64::midpoint(a, b);
                 if mid > a && mid < b && bows(a, b) {
@@ -1359,7 +1370,7 @@ fn refine_in_every_chart(
                     }
                     if parameters.len() > ceiling {
                         stops.ceiling = true;
-                        return (parameters, stops);
+                        return Ok((parameters, stops));
                     }
                     parameters.insert(i + 1, mid);
                 } else {
@@ -1368,7 +1379,7 @@ fn refine_in_every_chart(
             }
         }
         if parameters.len() == before {
-            return (parameters, stops);
+            return Ok((parameters, stops));
         }
     }
 }
@@ -1455,7 +1466,8 @@ fn edge_sizing_chart_continues_after_a_blocked_span() {
         (&plane, &ogeom_math::Transform::IDENTITY),
         settings,
         tol,
-    );
+    )
+    .unwrap();
     assert!(met.floor && !met.unbounded);
     // The first half-chord is shorter than 0.15. On the remaining arc
     // every span of angle >= 0.4 can still halve and exceeds the sag limit.
