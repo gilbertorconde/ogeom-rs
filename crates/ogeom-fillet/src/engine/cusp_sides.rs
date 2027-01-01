@@ -548,7 +548,7 @@ pub(crate) fn rounds(
     let Some(built) = super::fallback::applied(&mut scratch, solid, &edges, &tools, tol)? else {
         return Ok(None);
     };
-    if !ogeom_algo::check(&scratch, &built.shape, tol)?.is_valid() {
+    if !super::guards::built_soundly(&scratch, &built, tol)? {
         return Ok(None);
     }
     *model = scratch;
@@ -762,7 +762,7 @@ pub(crate) fn oblique_rim_rounds(
             _ => return Ok(None),
         }
     }
-    if !ogeom_algo::check(&scratch, &built.shape, tol)?.is_valid() {
+    if !super::guards::built_soundly(&scratch, &built, tol)? {
         return Ok(None);
     }
     *model = scratch;

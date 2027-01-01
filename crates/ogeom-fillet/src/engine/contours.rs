@@ -281,7 +281,7 @@ fn build(
     let Some(built) = super::marched_seats::applied(model, solid, once, &wedges, tol)? else {
         return Ok(None);
     };
-    super::guards::solid_fits(model, &built.shape, tol)?;
+    super::guards::built_fits(model, &built, tol)?;
     Ok(Some(built))
 }
 

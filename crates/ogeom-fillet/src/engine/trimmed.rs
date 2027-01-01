@@ -375,7 +375,7 @@ fn chamfer_with(
         Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
         Err(_) => return Ok(None),
     };
-    match super::guards::solid_fits(model, &built.shape, tol) {
+    match super::guards::built_fits(model, &built, tol) {
         Ok(()) => {}
         Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
         Err(_) => return Ok(None),

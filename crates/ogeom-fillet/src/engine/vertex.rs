@@ -87,7 +87,7 @@ fn round_own(
             super::vertex_curved::round(model, solid, vertex, corner, radius, tol)
         }
     }?;
-    super::guards::solid_fits(model, &built.shape, tol)?;
+    super::guards::built_fits(model, &built, tol)?;
     // As many solids and shells as before: a cut that takes the face a
     // feature stands on leaves the feature a solid of its own.
     let count = |model: &Model, shape: &Shape, kind| {

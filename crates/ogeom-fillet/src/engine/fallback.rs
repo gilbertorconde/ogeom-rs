@@ -1021,13 +1021,9 @@ pub(crate) fn cut_off_rounds(
         };
         built
     };
-    let found = ogeom_algo::check(model, &built.shape, tol)?;
-    if !found.is_valid() {
-        ogeom_core::ogeom_bail!(
-            Construction,
-            "the clipped strips fail their check: {:?}",
-            found.problems
-        );
+    let own = super::guards::built_problems(model, &built, tol)?;
+    if !own.is_empty() {
+        ogeom_core::ogeom_bail!(Construction, "the clipped strips fail their check: {own:?}");
     }
     Ok(Some(built))
 }

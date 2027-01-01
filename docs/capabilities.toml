@@ -1351,6 +1351,10 @@ crate = "ogeom-fillet"
 verdict = "partial"
 restriction = """Single edges, tangent chains and full rims blend, constant \
 and variable radius, and the corner where three blends meet is closed. \
+A solid that comes in failing its check on a face, or on what bounds \
+one, is rounded elsewhere and keeps that finding; what a round makes or \
+worsens is refused, and so is a boundary that crosses itself, faces \
+inward or stands open. \
 Where a convex and a concave round consume their shared triangular face \
 beside a sharp concave edge, a common planar end can trim both strips \
 and their signed corner. Both outer contacts must survive and the plane \
@@ -1833,6 +1837,8 @@ symbols = [
     "ogeom_fillet::fillet_faces",
 ]
 tests = [
+    "crates/ogeom-fillet/tests/fillet/inherited_problems.rs",
+    "crates/ogeom-fillet/tests/fillet/inherited_marched.rs",
     "crates/ogeom/tests/facade/blends.rs",
     "crates/ogeom/tests/facade/sheet_fillets.rs",
     "crates/ogeom-fillet/tests/fillet/bridge.rs",

@@ -472,7 +472,7 @@ pub(crate) fn rounds(
         ogeom_bail!(Construction, "the signed round leaves an open shell");
     }
     let shape = m.add_solid(&[shell])?;
-    guards::solid_fits_over(m, &shape, Some((&underside, plan.wall())), tol)?;
+    guards::solid_fits_over(m, &shape, None, Some((&underside, plan.wall())), tol)?;
     if guards::touches_itself(m, &shape, tol)?
         || !a::check_self_intersection(m, &shape, tol)?.is_empty()
         || !a::inside_out_faces(m, &shape, tol)?.is_empty()
