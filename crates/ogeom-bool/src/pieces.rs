@@ -739,7 +739,7 @@ pub(crate) fn outward_normal(
 /// How far apart two of a face's edges may honestly end in its chart: the
 /// loosest edge's tolerance, or the hug width where an edge is a fitted
 /// section that once ran along another before parting from it.
-pub(crate) fn outline_snap(face: &GFace, tol: Tolerances) -> f64 {
+pub(crate) fn outline_snap(face: crate::gather::FaceRead<'_>, tol: Tolerances) -> f64 {
     face.edges
         .iter()
         .fold(tol.confusion() * 1e2, |acc, e| acc.max(e.tolerance * 2.0))
@@ -870,7 +870,11 @@ pub(crate) fn bridge_outline_gaps(lines: &mut Vec<Vec<Point2>>, snap: f64) {
 /// shortest edge, measured the same way: the two ends of that edge would
 /// then read as one point, and the outline would close over nothing. Two
 /// ends of one edge are never joined.
-pub(crate) fn weld_outline_ends(lines: &mut [Vec<Point2>], face: &GFace, tol: Tolerances) {
+pub(crate) fn weld_outline_ends(
+    lines: &mut [Vec<Point2>],
+    face: crate::gather::FaceRead<'_>,
+    tol: Tolerances,
+) {
     let snap = outline_snap(face, tol);
     if snap <= 0.0 {
         return;
@@ -932,7 +936,7 @@ pub(crate) fn weld_outline_ends(lines: &mut [Vec<Point2>], face: &GFace, tol: To
                 // it.
                 if (j, end_j) >= (i, end_i)
                     || owner[j] == owner[i]
-                    || d <= param_snap(&face.surface, tol)
+                    || d <= param_snap(face.surface, tol)
                     || d > snap
                 {
                     return None;
@@ -1006,12 +1010,13 @@ pub(crate) fn within_face(
 
 /// Where a point sits in a face's chart, for a point up to `reach` off the
 /// face's surface and inside its trim. `None` elsewhere.
-pub(crate) fn chart_point_within(
-    face: &GFace,
+pub(crate) fn chart_point_within<'a>(
+    face: impl Into<crate::gather::FaceRead<'a>>,
     p: Point,
     reach: f64,
     tol: Tolerances,
 ) -> Option<Point2> {
+    let face = face.into();
     // Closed-form inversion for the analytic surfaces: the same-domain
     // resolution asks "where does this probe sit in the partner's chart", and
     // the partner may be any surface a face melts along: a plane against a
@@ -1070,7 +1075,7 @@ pub(crate) fn chart_point_within(
             Point2::new(foot.parameters.0, foot.parameters.1)
         }
     };
-    let at = fold_point_into_chart(raw, &face.surface, tol);
+    let at = fold_point_into_chart(raw, face.surface, tol);
     let lines = face.outline(tol)?;
     let trim = face.outline_trim(tol)?;
     // The face's boundary polylines are unwrapped (a winding ring may span

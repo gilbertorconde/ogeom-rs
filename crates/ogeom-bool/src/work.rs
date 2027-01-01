@@ -20,6 +20,15 @@ pub struct Work {
     /// Sections between two surfaces solved, rather than taken from an
     /// answer to the same question asked before.
     pub sections_solved: usize,
+    /// Pairs of faces whose findings were taken from a run before that
+    /// asked the same pair to the bit, rather than found again.
+    pub pairs_shared: usize,
+    /// Distinct faces written out into the store the runs share pairs
+    /// through, each once however many pairs it is in.
+    pub faces_written: usize,
+    /// Bytes of the questions the shared pairs are kept under, each
+    /// counted once when kept.
+    pub question_bytes: usize,
     /// Pieces the gathered faces were split into and classified.
     pub pieces: usize,
     /// Cuts made by trimming the faces a tool's wedges sit on, with no
@@ -53,6 +62,9 @@ thread_local! {
             face_pairs: 0,
             marched_pairs: 0,
             sections_solved: 0,
+            pairs_shared: 0,
+            faces_written: 0,
+            question_bytes: 0,
             pieces: 0,
             seated_cuts: 0,
             seated_fills: 0,
