@@ -341,7 +341,7 @@ pub(super) fn trimming_rings(
             tol,
         );
         met &= closure_met.get();
-        snap_chart_junctions(ring, anchors, surface, tol);
+        snap_chart_junctions(ring, anchors, surface, tol)?;
     }
 
     // Points closer than the triangulator's own resolution make it refuse
@@ -477,8 +477,8 @@ pub(super) fn trimming_rings(
     // and a constraint through a vertex is one the triangulation refuses.
     for (ring, anchors) in rings.iter_mut().zip(ring_anchors.iter_mut()) {
         let reach = chart_reach(ring);
-        merge_near_duplicates(ring, anchors, reach, tol.confusion());
-        remove_spikes(ring, anchors, reach, tol.confusion());
+        merge_near_duplicates(ring, anchors, reach, tol.confusion())?;
+        remove_spikes(ring, anchors, reach, tol.confusion())?;
     }
     let long_enough: Vec<bool> = rings.iter().map(|r| r.len() >= 3).collect();
     let mut it = long_enough.iter();
@@ -1130,20 +1130,25 @@ pub(super) fn chart_reach(ring: &[Point2]) -> Option<ChartReach> {
 /// anchors are more than `apart` from each other stay two: they are
 /// different points of the edges, which each face sharing those edges
 /// draws, however small this face's chart makes the step between them.
+///
+/// # Errors
+///
+/// [`Cancelled`](ogeom_core::OgeomError::Cancelled) if the active watch is.
 pub(super) fn merge_near_duplicates(
     ring: &mut Vec<Point2>,
     anchors: &mut Vec<Option<Point>>,
     reach: Option<ChartReach>,
     apart: f64,
-) {
+) -> OgeomResult<()> {
     let Some(reach) = reach else {
-        return;
+        return Ok(());
     };
     if ring.len() < 2 || anchors.len() != ring.len() {
-        return;
+        return Ok(());
     }
     let mut i = 0;
     while i < ring.len() && ring.len() >= 2 {
+        ogeom_core::progress::checkpoint()?;
         let next = (i + 1) % ring.len();
         let distinct = matches!(
             (anchors[i], anchors[next]),
@@ -1164,6 +1169,7 @@ pub(super) fn merge_near_duplicates(
             i += 1;
         }
     }
+    Ok(())
 }
 
 /// Strip every `p, q, p` from a ring (a point stepped out to and straight
@@ -1172,19 +1178,24 @@ pub(super) fn merge_near_duplicates(
 /// neighbour. Two `p` whose anchors are more than `apart` from each other
 /// are not one point come back to: a vertex between two steps along its
 /// edges, which a large chart draws a hair apart, is no spike.
+///
+/// # Errors
+///
+/// [`Cancelled`](ogeom_core::OgeomError::Cancelled) if the active watch is.
 pub(super) fn remove_spikes(
     ring: &mut Vec<Point2>,
     anchors: &mut Vec<Option<Point>>,
     reach: Option<ChartReach>,
     apart: f64,
-) {
+) -> OgeomResult<()> {
     let Some(reach) = reach else {
-        return;
+        return Ok(());
     };
     loop {
+        ogeom_core::progress::checkpoint()?;
         let n = ring.len();
         if n < 3 || anchors.len() != n {
-            return;
+            return Ok(());
         }
         let Some(tip) = (0..n).find(|&i| {
             let (before, after) = ((i + n - 1) % n, (i + 1) % n);
@@ -1194,7 +1205,7 @@ pub(super) fn remove_spikes(
                     (Some(a), Some(b)) if a.distance(b) > apart
                 )
         }) else {
-            return;
+            return Ok(());
         };
         // The tip and one of its two identical neighbours go.
         let neighbour = (tip + 1) % n;
@@ -1213,15 +1224,19 @@ pub(super) fn remove_spikes(
 /// Split a nonincident side at a boundary vertex within chart and surface
 /// precision. Both occurrences carry the same coordinates and spatial anchor,
 /// making the junction explicit even under exact orientation predicates.
+///
+/// # Errors
+///
+/// [`Cancelled`](ogeom_core::OgeomError::Cancelled) if the active watch is.
 pub(super) fn snap_chart_junctions(
     ring: &mut Vec<Point2>,
     anchors: &mut Vec<Option<Point>>,
     surface: &SurfaceGeometry,
     tol: Tolerances,
-) {
+) -> OgeomResult<()> {
     let original = ring.to_vec();
     if original.len() < 3 {
-        return;
+        return Ok(());
     }
     // Index both axes: a seam can have thousands of samples at one u, even
     // when u is the chart's longer axis. Query the sparser band at each point.
@@ -1229,10 +1244,11 @@ pub(super) fn snap_chart_junctions(
     let x_bands = RingBands::over(std::slice::from_ref(&indexed));
     let y_bands = RingBands::over(std::slice::from_ref(&original));
     if x_bands.bands.is_empty() || y_bands.bands.is_empty() {
-        return;
+        return Ok(());
     }
     let mut junctions = Vec::new();
     for (i, p) in original.iter().copied().enumerate() {
+        ogeom_core::progress::checkpoint()?;
         let nearest = junction_candidates(&x_bands, &y_bands, p, tol.parametric())
             .iter()
             .flatten()
@@ -1265,7 +1281,7 @@ pub(super) fn snap_chart_junctions(
         }
     }
     if junctions.is_empty() {
-        return;
+        return Ok(());
     }
     // Rebuild in side order so many junctions require one linear copy.
     // Each shared vertex bends its constraint by at most the accepted reach.
@@ -1285,6 +1301,7 @@ pub(super) fn snap_chart_junctions(
             junctions.next();
         }
     }
+    Ok(())
 }
 
 /// Any side within `reach` of a point overlaps its band on both axes. Either

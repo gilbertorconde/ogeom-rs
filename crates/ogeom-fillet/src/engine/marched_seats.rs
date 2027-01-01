@@ -452,7 +452,7 @@ pub(super) fn applied(
     let Some(built) = super::fallback::applied(model, solid, &edges, &tools, tol)? else {
         return Ok(None);
     };
-    if !ogeom_algo::check(model, &built.shape, tol)?.is_valid() {
+    if !super::guards::built_soundly(model, &built, tol)? {
         return Ok(None);
     }
     Ok(Some(built))

@@ -494,7 +494,7 @@ pub(crate) fn rounds_with(
     let Some(built) = super::fallback::applied(&mut scratch, solid, &edges, &tools, tol)? else {
         return Ok(None);
     };
-    match super::guards::solid_fits(&scratch, &built.shape, tol) {
+    match super::guards::built_fits(&scratch, &built, tol) {
         Ok(()) => {
             *model = scratch;
             Ok(Some(built))
@@ -889,7 +889,7 @@ pub(crate) fn carried_out(
     let Some(built) = super::fallback::applied(&mut scratch, solid, &edges, &tools, tol)? else {
         return Ok(None);
     };
-    match super::guards::solid_fits(&scratch, &built.shape, tol) {
+    match super::guards::built_fits(&scratch, &built, tol) {
         Ok(()) => {
             *model = scratch;
             Ok(Some(built))
@@ -1007,7 +1007,7 @@ pub(crate) fn concave_ends(
     let Some(built) = super::fallback::applied(&mut scratch, solid, &edges, &tools, tol)? else {
         return Ok(None);
     };
-    match super::guards::solid_fits(&scratch, &built.shape, tol) {
+    match super::guards::built_fits(&scratch, &built, tol) {
         Ok(()) => {
             *model = scratch;
             Ok(Some(built))

@@ -6,6 +6,7 @@ use super::*;
 // --- the filler --------------------------------------------------------------
 
 /// One section curve between a face of `a` and a face of `b`.
+#[derive(Clone)]
 pub(crate) struct SectionRec {
     pub(crate) curve: Curve,
     /// The pcurve on the A face's surface, sharing the curve's parameter.
@@ -259,6 +260,7 @@ pub(crate) fn contact_intervals(
 /// other), so it takes no part in the arrangement or the classification.
 /// It is still a curve that exists on the result, and a section view
 /// through a tangency has to show it, so it is carried alongside.
+#[derive(Clone)]
 pub(crate) struct TangentRec {
     pub(crate) curve: Curve,
     pub(crate) pc_a: PlanarCurve,
@@ -286,8 +288,8 @@ pub(crate) struct TangentRec {
 /// tolerance widens by the move. Curves or pcurves other than clamped
 /// B-splines are left as they are.
 pub(crate) fn snapped_to_vertices(
-    fa: &GFace,
-    fb: &GFace,
+    fa: crate::gather::FaceRead<'_>,
+    fb: crate::gather::FaceRead<'_>,
     curve: Curve,
     pa: PlanarCurve,
     pb: PlanarCurve,
@@ -301,7 +303,7 @@ pub(crate) fn snapped_to_vertices(
     let reach = SNAP_REACH * fa.chord_scale.min(fb.chord_scale);
     let on = SNAP_ON * tol.confusion();
     let mut vertices: Vec<Point> = Vec::new();
-    for e in fa.edges.iter().chain(&fb.edges) {
+    for e in fa.edges.iter().chain(fb.edges) {
         for t in [e.crange.0, e.crange.1] {
             vertices.push(e.curve.point_at(t, tol)?);
         }
@@ -344,12 +346,8 @@ pub(crate) fn snapped_to_vertices(
         for (k, (face, pcurve)) in [(fa, &pa), (fb, &pb)].into_iter().enumerate() {
             let (pl, ph) = pcurve.domain();
             let guess = pcurve.point_at(if end == 0 { pl } else { ph }, tol)?;
-            let foot = ogeom_algo::project_on_surface_from(
-                &face.surface,
-                vertex,
-                (guess.x, guess.y),
-                tol,
-            )?;
+            let foot =
+                ogeom_algo::project_on_surface_from(face.surface, vertex, (guess.x, guess.y), tol)?;
             if foot.distance > on {
                 ok = false;
                 break;
@@ -441,11 +439,11 @@ pub(crate) const SNAP_TOUCH: f64 = 1e-2;
 /// edge of `target` end to end, each end within `weld` of that edge.
 pub(crate) fn shared_line(
     ends: &[Point],
-    target: &GFace,
+    target: crate::gather::FaceRead<'_>,
     weld: f64,
     tol: Tolerances,
 ) -> OgeomResult<bool> {
-    for t in &target.edges {
+    for t in target.edges {
         if !matches!(&*t.curve, Curve::Line(_)) {
             continue;
         }
@@ -481,7 +479,7 @@ pub(crate) fn shared_line(
 /// plane its corners do not bound; otherwise whether an edge of it lies in
 /// the plane, both ends within the confusion distance.
 pub(crate) fn one_side_of(
-    face: &GFace,
+    face: crate::gather::FaceRead<'_>,
     plane: ogeom_math::quadric::Plane,
     tol: Tolerances,
 ) -> OgeomResult<Option<bool>> {
@@ -490,7 +488,7 @@ pub(crate) fn one_side_of(
     }
     let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut edge_in = false;
-    for e in &face.edges {
+    for e in face.edges {
         if !matches!(&*e.curve, Curve::Line(_)) {
             return Ok(None);
         }
@@ -1497,6 +1495,7 @@ pub(crate) struct SectionPiece {
 /// One boundary edge of one argument's face, lying in a face of the other
 /// argument's own surface: the splitting curve same-domain contact
 /// contributes, since coincident surfaces have no section curve to offer.
+#[derive(Clone)]
 pub(crate) struct ContactRec {
     /// The owner's world curve and the sub-range its edge covers.
     pub(crate) curve: Curve,

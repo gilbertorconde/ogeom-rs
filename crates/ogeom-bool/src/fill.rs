@@ -4,6 +4,8 @@
 use super::*;
 use ogeom_intersect::{CurveCurveOptions, intersect_curves};
 
+use crate::gather::FaceRead;
+
 /// A section between two surfaces, asked once and answered to every face
 /// pair that asks it again.
 pub(crate) type Met =
@@ -26,6 +28,7 @@ pub(crate) struct MetBefore {
     sections: std::sync::Mutex<ogeom_core::FastMap<u64, Vec<(Asked, Met)>>>,
     crossings: std::sync::Mutex<ogeom_core::FastMap<Box<[u8]>, CurvesMet>>,
     pierced: std::sync::Mutex<ogeom_core::FastMap<Box<str>, std::sync::Arc<Pierced>>>,
+    pairs: std::sync::Mutex<Pairs>,
 }
 
 /// A surface made ready for the curves that pierce it, and where each one
@@ -273,6 +276,507 @@ fn curves_met(
     }
 }
 
+/// What one pair of faces finds: the sections, contacts and tangent
+/// contacts between them, and whether they cross an extrusion's rim.
+#[derive(Default, Clone)]
+pub(crate) struct PairFound {
+    sections: Vec<SectionRec>,
+    contacts: Vec<ContactRec>,
+    tangents: Vec<TangentRec>,
+    same_pairs: Vec<(usize, usize)>,
+    rim_crossed: bool,
+    #[cfg(feature = "test-hooks")]
+    marched: usize,
+    #[cfg(feature = "test-hooks")]
+    solved: usize,
+    #[cfg(feature = "test-hooks")]
+    shared: usize,
+}
+
+/// The place [`find_pair`] gives both faces in what it finds: it is not
+/// told where they stand, and [`PairFound::at`] writes that in.
+const UNPLACED: usize = usize::MAX;
+
+impl PairFound {
+    /// What a pair found, as the pair of faces at `ia` and `ib` finds it:
+    /// a pair's findings name its faces by those places and by nothing
+    /// else, each section and tangent contact as `ia` on `a` and `ib` on
+    /// `b`, each contact by the side it lands on.
+    fn at(mut self, ia: usize, ib: usize) -> Self {
+        let found = &mut self;
+        for section in &mut found.sections {
+            (section.face_a, section.face_b) = (ia, ib);
+        }
+        for contact in &mut found.contacts {
+            contact.target_face = if contact.target_from_a { ia } else { ib };
+        }
+        for tangent in &mut found.tangents {
+            (tangent.face_a, tangent.face_b) = (ia, ib);
+        }
+        found.same_pairs.fill((ia, ib));
+        self
+    }
+
+    /// What a pair found, taken again: it costs no work.
+    fn taken(&self) -> Self {
+        #[allow(unused_mut, reason = "the work counts are kept with test-hooks only")]
+        let mut found = self.clone();
+        #[cfg(feature = "test-hooks")]
+        {
+            found.marched = 0;
+            found.solved = 0;
+            found.shared = 1;
+        }
+        found
+    }
+}
+
+/// Bytes being written out for a question, and whether every number in
+/// them reads back to its own bits: a NaN, written alike whatever its
+/// bits, makes the question one that is never shared.
+struct Written {
+    out: Vec<u8>,
+    exact: bool,
+}
+
+impl Default for Written {
+    fn default() -> Self {
+        Self {
+            out: Vec::new(),
+            exact: true,
+        }
+    }
+}
+
+impl Written {
+    fn count(&mut self, n: usize) {
+        self.out.extend_from_slice(&(n as u64).to_le_bytes());
+    }
+
+    /// Floats as their bits.
+    fn bits(&mut self, values: &[f64]) {
+        for x in values {
+            self.out.extend_from_slice(&x.to_bits().to_le_bytes());
+        }
+    }
+
+    /// Text in its debug form, after its length: every float in it in the
+    /// form that reads back to its bits, but a NaN.
+    fn text(&mut self, args: std::fmt::Arguments<'_>) {
+        let written = args.to_string();
+        self.exact &= !written.contains("NaN");
+        self.count(written.len());
+        self.out.extend_from_slice(written.as_bytes());
+    }
+
+    fn point(&mut self, p: Point) {
+        self.bits(&[p.x, p.y, p.z]);
+    }
+
+    fn bounds(&mut self, b: &ogeom_math::Aabb) {
+        match (b.low(), b.high()) {
+            (Some(lo), Some(hi)) => {
+                self.out.push(b'B');
+                self.point(lo);
+                self.point(hi);
+            }
+            _ => self.out.push(b'E'),
+        }
+    }
+
+    fn curve(&mut self, curve: &Curve) {
+        let written = ogeom_topo::curve_content(curve);
+        self.count(written.len());
+        self.out.extend_from_slice(&written);
+    }
+}
+
+impl<'a> From<&'a KeptFace> for FaceRead<'a> {
+    fn from(face: &'a KeptFace) -> Self {
+        Self {
+            surface: &face.surface,
+            bound: &face.bound,
+            filter: &face.filter,
+            chord_scale: face.chord_scale,
+            tolerance: face.tolerance,
+            edges: &face.edges,
+            poles: &face.poles,
+            outline: &face.outline,
+            outline_trim: &face.outline_trim,
+        }
+    }
+}
+
+/// A copy of what [`FaceRead`] reads of a face, kept past the run that
+/// gathered it. Every part is copied as it is, to the bit, so it is
+/// written out as the face itself is.
+struct KeptFace {
+    surface: SurfaceGeometry,
+    bound: ogeom_math::Aabb,
+    filter: ogeom_math::Aabb,
+    chord_scale: f64,
+    tolerance: f64,
+    edges: Vec<BoundaryEdge>,
+    poles: Vec<PoleEdge>,
+    /// Never drawn: a kept face is only written out.
+    outline: crate::gather::OutlineCell,
+    outline_trim: crate::gather::TrimCell,
+}
+
+impl KeptFace {
+    fn of(face: FaceRead<'_>) -> Self {
+        Self {
+            surface: face.surface.clone(),
+            bound: *face.bound,
+            filter: *face.filter,
+            chord_scale: face.chord_scale,
+            tolerance: face.tolerance,
+            edges: face.edges.to_vec(),
+            poles: face.poles.to_vec(),
+            outline: crate::gather::OutlineCell::new(),
+            outline_trim: crate::gather::TrimCell::new(),
+        }
+    }
+}
+
+/// Everything [`FaceRead`] reads of `face`, written out. `None` where a
+/// NaN stands in what is written in text.
+fn written_face(face: FaceRead<'_>) -> Option<Vec<u8>> {
+    // Every field, named, here and in each edge and pole: one added must
+    // be written too. The outline and its trim are drawn from the edges,
+    // the poles and the surface at the run's tolerances, which the
+    // question holds.
+    let FaceRead {
+        surface,
+        bound,
+        filter,
+        chord_scale,
+        tolerance,
+        edges,
+        poles,
+        outline: _,
+        outline_trim: _,
+    } = face;
+    let mut out = Written::default();
+    out.text(format_args!("{surface:?}"));
+    out.bounds(bound);
+    out.bounds(filter);
+    out.bits(&[chord_scale, tolerance]);
+    out.count(edges.len());
+    for edge in edges {
+        let BoundaryEdge {
+            node,
+            curve,
+            crange,
+            pcurve,
+            prange,
+            other_side,
+            seam,
+            tolerance,
+            standoff,
+            residual,
+            walked,
+            image,
+            ends_tolerance,
+            ends,
+            vertices,
+            vertex_nodes,
+            vertex_radii,
+            bound,
+        } = edge;
+        out.text(format_args!(
+            "{node:?}{pcurve:?}{other_side:?}{seam:?}{walked:?}{vertex_nodes:?}{:?}",
+            image.is_some()
+        ));
+        out.curve(curve);
+        if let Some(image) = image {
+            out.curve(image);
+        }
+        out.bits(&[
+            crange.0,
+            crange.1,
+            prange.0,
+            prange.1,
+            *tolerance,
+            *standoff,
+            *residual,
+            *ends_tolerance,
+            ends[0].1,
+            ends[1].1,
+            vertex_radii[0],
+            vertex_radii[1],
+        ]);
+        for p in [ends[0].0, ends[1].0, vertices[0], vertices[1]] {
+            out.point(p);
+        }
+        out.bounds(bound);
+    }
+    out.count(poles.len());
+    for pole in poles {
+        let PoleEdge {
+            point,
+            pcurve,
+            prange,
+            radius,
+        } = pole;
+        out.text(format_args!("{pcurve:?}"));
+        out.point(*point);
+        out.bits(&[prange.0, prange.1, *radius]);
+    }
+    out.exact.then_some(out.out)
+}
+
+/// What a pair of faces' question holds past the faces themselves: their
+/// windows, whether the pair was noted as meeting only along an edge,
+/// whether rims are crossed in closed form, whether faces are asked to
+/// coincide as stated, the share of a hug's reach the two solids' size
+/// allows, and the tolerances. The work on a pair is given these and the
+/// faces, and nothing else.
+#[derive(Clone, Copy)]
+struct Asks {
+    windows: [Option<ogeom_intersect::ParameterWindow>; 2],
+    noted: bool,
+    at_rims: bool,
+    as_stated: bool,
+    hug_share: f64,
+    tol: Tolerances,
+}
+
+impl Asks {
+    /// The whole question: the two faces by the ids [`Pairs::face_id`]
+    /// gives their written forms, then the rest. `None` where a NaN stands
+    /// in what is written in text.
+    fn written(&self, faces: [FaceId; 2]) -> Option<Vec<u8>> {
+        // Every field, named: one added must be written here too.
+        let Self {
+            windows,
+            noted,
+            at_rims,
+            as_stated,
+            hug_share,
+            tol,
+        } = *self;
+        let mut out = Written::default();
+        for face in faces {
+            out.count(face.0);
+        }
+        out.bits(&[hug_share]);
+        out.text(format_args!(
+            "{:?}{:?}{noted}{at_rims}{as_stated}{tol:?}",
+            windows[0], windows[1]
+        ));
+        out.exact.then_some(out.out)
+    }
+}
+
+/// A pair found by a run that wrote no question for it, with what its
+/// question is written from.
+struct Unwritten {
+    faces: [std::sync::Arc<KeptFace>; 2],
+    asks: Asks,
+    found: std::sync::Arc<PairFound>,
+}
+
+/// A face's written form ([`written_face`]) as a store knows it: the
+/// place it took among the forms the store holds. A store gives each
+/// distinct form one id, the first time it is met, and never another.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FaceId(usize);
+
+/// What pairs of faces found, under their questions written out, and
+/// those whose questions are not yet written. Each face is written out
+/// once and held once, in `faces`; a question names its faces by id.
+#[derive(Default)]
+struct Pairs {
+    faces: ogeom_core::FastMap<Box<[u8]>, FaceId>,
+    written: ogeom_core::FastMap<Box<[u8]>, std::sync::Arc<PairFound>>,
+    unwritten: Vec<Unwritten>,
+}
+
+impl Pairs {
+    /// The id of the face written out as `written`: the one it was given
+    /// when first met, or the next where it is new. Ids are given in
+    /// order and none is taken back, so two forms never share one.
+    fn face_id(&mut self, written: Vec<u8>) -> FaceId {
+        let next = FaceId(self.faces.len());
+        let id = *self.faces.entry(written.into_boxed_slice()).or_insert(next);
+        #[cfg(feature = "test-hooks")]
+        if id == next {
+            work::add(|w| w.faces_written += 1);
+        }
+        id
+    }
+
+    /// Keeps `found` under `question`, unless a pair is kept there already.
+    fn keep(&mut self, question: Vec<u8>, found: std::sync::Arc<PairFound>) {
+        #[cfg(feature = "test-hooks")]
+        let (bytes, held) = (question.len(), self.written.len());
+        self.written
+            .entry(question.into_boxed_slice())
+            .or_insert(found);
+        #[cfg(feature = "test-hooks")]
+        if self.written.len() > held {
+            work::add(|w| w.question_bytes += bytes);
+        }
+    }
+}
+
+/// Writes out, outside the store's lock, the question of every pair the
+/// store keeps without one, each face once, and keeps them under it.
+fn write_out(store: &std::sync::Mutex<Pairs>) {
+    let lock = || {
+        store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let unwritten = core::mem::take(&mut lock().unwritten);
+    if unwritten.is_empty() {
+        return;
+    }
+    let mut faces: ogeom_core::FastMap<*const KeptFace, Option<Vec<u8>>> =
+        ogeom_core::FastMap::default();
+    for pair in &unwritten {
+        for face in &pair.faces {
+            faces
+                .entry(std::sync::Arc::as_ptr(face))
+                .or_insert_with(|| written_face(FaceRead::from(&**face)));
+        }
+    }
+    let mut store = lock();
+    let ids: ogeom_core::FastMap<*const KeptFace, Option<FaceId>> = faces
+        .into_iter()
+        .map(|(at, written)| (at, written.map(|w| store.face_id(w))))
+        .collect();
+    for pair in unwritten {
+        let [a, b] = pair
+            .faces
+            .each_ref()
+            .map(|f| ids[&std::sync::Arc::as_ptr(f)]);
+        if let (Some(a), Some(b)) = (a, b)
+            && let Some(question) = pair.asks.written([a, b])
+        {
+            store.keep(question, pair.found);
+        }
+    }
+}
+
+/// Where the work on a pair of faces takes the sections it asks: the store
+/// shared between runs, which keys each section by everything it is a
+/// function of, or, where there is none, a memo of this fill's keyed by the
+/// faces' carriers. Only work given the store is kept for other runs.
+#[derive(Clone, Copy)]
+enum Sections<'a> {
+    Shared(&'a MetBefore),
+    Once(
+        &'a std::sync::Mutex<ogeom_core::FastMap<(usize, usize, u64), Met>>,
+        (usize, usize),
+    ),
+}
+
+/// The work on one pair of faces: a plain function, so it reads nothing but
+/// its arguments and global state, and it leaves the faces [`UNPLACED`].
+type FindPair =
+    for<'a> fn(FaceRead<'a>, FaceRead<'a>, Asks, Sections<'a>) -> OgeomResult<PairFound>;
+
+/// Each of `pairs` as `find` finds it, in order, taking from `seen` what a
+/// pair asked to the bit again found before and keeping there what it
+/// finds afresh.
+///
+/// `find` is given the two faces as [`FaceRead`] holds them, what `asks`
+/// gives for the pair and where to take sections, and nothing else. What
+/// it finds is a function of those faces, of the same [`Asks`] the
+/// question is written from, and of the sections it asks, which `seen`
+/// gives by their own content. A pair names
+/// its faces by their places in the solids, which differ between runs that
+/// gather different faces: `find` is not told them, and every pair found
+/// or taken is placed here ([`PairFound::at`]). A pair that refuses is not
+/// kept, nor one found while the work was being cancelled, nor one whose
+/// question cannot be written out exactly.
+///
+/// Writing a question out costs more than many pairs cost to find, and
+/// only a later run can use it. So where `seen` holds nothing yet, no
+/// question is written: each pair found is kept with a copy of what its
+/// question is written from, and the first run to find `seen` holding
+/// something writes those out before it asks.
+fn pairs_found<'a>(
+    pairs: &[(usize, usize)],
+    seen: Option<&'a MetBefore>,
+    faces: [&'a [GFace]; 2],
+    asks: impl Fn(usize, usize) -> Asks + Sync,
+    unshared: impl Fn(usize, usize) -> Sections<'a> + Sync,
+    find: FindPair,
+) -> Vec<OgeomResult<PairFound>> {
+    let face = |side: usize, at: usize| faces[side][at].read();
+    let Some(seen) = seen else {
+        return ogeom_core::parallel::map_ordered(pairs, |_, &(ia, ib)| {
+            find(face(0, ia), face(1, ib), asks(ia, ib), unshared(ia, ib)).map(|f| f.at(ia, ib))
+        });
+    };
+    let store = || {
+        seen.pairs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    write_out(&seen.pairs);
+    let first = store().written.is_empty();
+    let asked: Vec<Asks> = pairs.iter().map(|&(ia, ib)| asks(ia, ib)).collect();
+    if first {
+        let found = ogeom_core::parallel::map_ordered(pairs, |k, &(ia, ib)| {
+            find(face(0, ia), face(1, ib), asked[k], Sections::Shared(seen))
+        });
+        if ogeom_core::progress::checkpoint().is_ok() {
+            let kept: [Vec<std::sync::OnceLock<std::sync::Arc<KeptFace>>>; 2] =
+                faces.map(|g| g.iter().map(|_| std::sync::OnceLock::new()).collect());
+            let keep = |side: usize, at: usize| {
+                kept[side][at]
+                    .get_or_init(|| std::sync::Arc::new(KeptFace::of(face(side, at))))
+                    .clone()
+            };
+            let unwritten: Vec<Unwritten> = pairs
+                .iter()
+                .zip(&found)
+                .zip(&asked)
+                .filter_map(|((&(ia, ib), found), &asks)| {
+                    Some(Unwritten {
+                        faces: [keep(0, ia), keep(1, ib)],
+                        asks,
+                        found: std::sync::Arc::new(found.as_ref().ok()?.clone()),
+                    })
+                })
+                .collect();
+            store().unwritten.extend(unwritten);
+        }
+        return pairs
+            .iter()
+            .zip(found)
+            .map(|(&(ia, ib), found)| found.map(|f| f.at(ia, ib)))
+            .collect();
+    }
+    // Each face written out and given its id once, for every pair it is
+    // in; the store's lock is taken only to look the written form up.
+    let ids: [Vec<std::sync::OnceLock<Option<FaceId>>>; 2] =
+        faces.map(|g| g.iter().map(|_| std::sync::OnceLock::new()).collect());
+    let id = |side: usize, at: usize| {
+        *ids[side][at].get_or_init(|| written_face(face(side, at)).map(|w| store().face_id(w)))
+    };
+    let question = |k: usize, ia: usize, ib: usize| asked[k].written([id(0, ia)?, id(1, ib)?]);
+    ogeom_core::parallel::map_ordered(pairs, |k, &(ia, ib)| {
+        ogeom_core::progress::checkpoint()?;
+        let work = || find(face(0, ia), face(1, ib), asked[k], Sections::Shared(seen));
+        let Some(question) = question(k, ia, ib) else {
+            return work().map(|f| f.at(ia, ib));
+        };
+        if let Some(found) = store().written.get(question.as_slice()).cloned() {
+            return Ok(found.taken().at(ia, ib));
+        }
+        let found = work()?;
+        if ogeom_core::progress::checkpoint().is_ok() {
+            store().keep(question, std::sync::Arc::new(found.clone()));
+        }
+        Ok(found.at(ia, ib))
+    })
+}
+
 /// The section between two whole surfaces, as
 /// [`intersect_surfaces`](ogeom_intersect::intersect_surfaces) answers it,
 /// taken from the enclosing [`sharing_sections`] or boolean where one was
@@ -325,8 +829,10 @@ thread_local! {
 /// pair of surfaces asked, a copy of the two surfaces (a B-spline's control
 /// net included) and the section curves found between them; for each
 /// distinct pair of curves crossed, both curves written out and their
-/// crossings; and for each surface an edge was pierced by, a copy of it
-/// with the cells or patches it was sampled into.
+/// crossings; for each distinct pair of faces asked, a copy of both faces'
+/// surfaces and edges or both written out, and what was found between
+/// them; and for each surface an edge was pierced by, a copy of it with
+/// the cells or patches it was sampled into.
 pub fn sharing_sections<T>(f: impl FnOnce() -> T) -> T {
     struct Forget;
     impl Drop for Forget {
@@ -428,18 +934,6 @@ pub(crate) fn fill(
     // and writes only its own findings, so the pairs are asked in parallel
     // and their findings joined in pair order, the order a single thread
     // would have produced them in.
-    #[derive(Default)]
-    struct PairFound {
-        sections: Vec<SectionRec>,
-        contacts: Vec<ContactRec>,
-        tangents: Vec<TangentRec>,
-        same_pairs: Vec<(usize, usize)>,
-        rim_crossed: bool,
-        #[cfg(feature = "test-hooks")]
-        marched: usize,
-        #[cfg(feature = "test-hooks")]
-        solved: usize,
-    }
     let at_rims = AT_RIMS.get();
     let as_stated = AS_STATED.get();
     let along_edges = along_edges::Noted::read();
@@ -475,321 +969,400 @@ pub(crate) fn fill(
     let met_once: std::sync::Mutex<ogeom_core::FastMap<(usize, usize, u64), Met>> =
         std::sync::Mutex::default();
     let met_before = MET_BEFORE.with(|seen| seen.borrow().clone());
-    let found = ogeom_core::parallel::map_ordered(
-        &pairs,
-        |_, &(ia, ib)| -> OgeomResult<PairFound> {
-            ogeom_core::progress::checkpoint()?;
-            let (fa, fb) = (&ga.faces[ia], &gb.faces[ib]);
-            let ((carrier_a, window_a), (carrier_b, window_b)) = (carriers_a[ia], carriers_b[ib]);
-            let admitted = fa.filter.intersects(&fb.filter);
-            let mut out = PairFound::default();
-            let scale = fa.chord_scale.min(fb.chord_scale);
-            let chord = (scale * 1e-7).max(tol.confusion() * 0.5);
-            // A spline extrusion may carry a long profile while only a tiny
-            // part meets this face. Its box is not an accuracy budget for
-            // the section: that section can end on an exact planar cap,
-            // whose vertex must not drift with the profile's overall size.
-            let chord = if matches!(fa.surface, SurfaceGeometry::Extrusion(_))
-                || matches!(fb.surface, SurfaceGeometry::Extrusion(_))
-            {
-                chord.min(tol.confusion())
-            } else {
-                chord
-            };
-            let options = IntersectOptions {
-                // The fit budget scales with the chord: a section against a
-                // fitted surface cannot honestly land closer than the
-                // geometry it cuts, and whatever it carries is stated on
-                // the record and widens every filter downstream.
-                tolerance: chord,
-                marching: ogeom_intersect::Marching {
-                    chord,
-                    ..ogeom_intersect::Marching::default()
-                },
-            };
-            // A plane across a B-spline extrusion's rim, split there in
-            // closed form on the run that asks for it, and noted on any
-            // other.
-            let at_rim = if at_rims {
-                ogeom_intersect::plane_extrusion_at_rims(&fa.surface, &fb.surface, tol)
-            } else {
-                out.rim_crossed =
-                    ogeom_intersect::crosses_extrusion_rim(&fa.surface, &fb.surface, tol);
-                None
-            };
-            // The intersector measures a pair without a closed form for
-            // coincidence at the chord; the faces' own stated looseness is
-            // asked here, since only the faces know it.
-            // A blend's band and a face it was built against: they meet
-            // along the band's rail, which the wedge's leg on that face
-            // splits it along.
-            let noted = fa.carrier.1.is_identity()
+    let asks = |ia: usize, ib: usize| {
+        let (fa, fb) = (&ga.faces[ia], &gb.faces[ib]);
+        Asks {
+            windows: [carriers_a[ia].1, carriers_b[ib].1],
+            noted: fa.carrier.1.is_identity()
                 && fb.carrier.1.is_identity()
                 && along_edges.holds(
                     (&fa.surface, &fb.surface),
                     (fa.carrier.0, fb.carrier.0),
                     tol,
-                );
-            let met = if noted {
+                ),
+            at_rims,
+            as_stated,
+            hug_share,
+            tol,
+        }
+    };
+    let found = pairs_found(
+        &pairs,
+        met_before.as_deref(),
+        [&ga.faces, &gb.faces],
+        asks,
+        |ia, ib| Sections::Once(&met_once, (carriers_a[ia].0, carriers_b[ib].0)),
+        find_pair,
+    );
+    /// The work on one pair of faces, `fa` on `a` and `fb` on `b`: a
+    /// function of its arguments, and every argument is part of the
+    /// question [`pairs_found`] keeps its findings under. Of a face it is
+    /// given only the [`FaceRead`] view, every field of which is written
+    /// but the outline's cell, drawn from those fields. It is not told where
+    /// the faces stand in their solids and names both [`UNPLACED`]. Of
+    /// global state it reads the checkpoint that cancels it, the diagnostic
+    /// print mask, and the scheduling state of nested parallel stages,
+    /// none of which changes what it finds.
+    fn find_pair(
+        fa: FaceRead<'_>,
+        fb: FaceRead<'_>,
+        asks: Asks,
+        sections: Sections<'_>,
+    ) -> OgeomResult<PairFound> {
+        ogeom_core::progress::checkpoint()?;
+        let Asks {
+            windows: [window_a, window_b],
+            noted,
+            at_rims,
+            as_stated,
+            hug_share,
+            tol,
+        } = asks;
+        let admitted = fa.filter.intersects(fb.filter);
+        let mut out = PairFound::default();
+        let scale = fa.chord_scale.min(fb.chord_scale);
+        let chord = (scale * 1e-7).max(tol.confusion() * 0.5);
+        // A spline extrusion may carry a long profile while only a tiny
+        // part meets this face. Its box is not an accuracy budget for
+        // the section: that section can end on an exact planar cap,
+        // whose vertex must not drift with the profile's overall size.
+        let chord = if matches!(fa.surface, SurfaceGeometry::Extrusion(_))
+            || matches!(fb.surface, SurfaceGeometry::Extrusion(_))
+        {
+            chord.min(tol.confusion())
+        } else {
+            chord
+        };
+        let options = IntersectOptions {
+            // The fit budget scales with the chord: a section against a
+            // fitted surface cannot honestly land closer than the
+            // geometry it cuts, and whatever it carries is stated on
+            // the record and widens every filter downstream.
+            tolerance: chord,
+            marching: ogeom_intersect::Marching {
+                chord,
+                ..ogeom_intersect::Marching::default()
+            },
+        };
+        // A plane across a B-spline extrusion's rim, split there in
+        // closed form on the run that asks for it, and noted on any
+        // other.
+        let at_rim = if at_rims {
+            ogeom_intersect::plane_extrusion_at_rims(fa.surface, fb.surface, tol)
+        } else {
+            out.rim_crossed = ogeom_intersect::crosses_extrusion_rim(fa.surface, fb.surface, tol);
+            None
+        };
+        // The intersector measures a pair without a closed form for
+        // coincidence at the chord; the faces' own stated looseness is
+        // asked here, since only the faces know it.
+        // A blend's band and a face it was built against (`noted`): they
+        // meet along the band's rail, which the wedge's leg on that face
+        // splits it along.
+        let met = if noted {
+            SurfaceIntersection::Apart
+        } else if coincide_as_stated(fa, fb, as_stated, tol) {
+            SurfaceIntersection::Same
+        } else if let Some(found) = at_rim {
+            if found.is_empty() {
                 SurfaceIntersection::Apart
-            } else if coincide_as_stated(fa, fb, as_stated, tol) {
-                SurfaceIntersection::Same
-            } else if let Some(found) = at_rim {
-                if found.is_empty() {
-                    SurfaceIntersection::Apart
-                } else {
-                    SurfaceIntersection::Along(found)
-                }
             } else {
-                let solve = || {
-                    #[cfg(feature = "test-hooks")]
-                    {
-                        out.solved += 1;
-                    }
-                    intersect_surfaces_within(
-                        &fa.surface,
-                        &fb.surface,
-                        (window_a, window_b),
-                        options,
-                        tol,
-                    )
-                };
-                let met = match &met_before {
-                    Some(seen) => seen.answer(
-                        (
-                            (&fa.surface, &fb.surface),
-                            (window_a, window_b),
-                            options,
-                            tol,
-                        ),
-                        solve,
-                    ),
-                    None => {
-                        let once = met_once
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .entry((carrier_a, carrier_b, chord.to_bits()))
-                            .or_default()
-                            .clone();
-                        once.get_or_init(solve).clone()
-                    }
-                }?;
-                let wide_a = reaching(&fa.surface, &fb.surface, &met, tol)?;
-                let wide_b = reaching(&fb.surface, &fa.surface, &met, tol)?;
-                if wide_a.is_some() || wide_b.is_some() {
-                    // A stretched cylinder is walked whole: its faces'
-                    // window would cut the stretch back off.
-                    intersect_surfaces_within(
-                        wide_a.as_ref().unwrap_or(&fa.surface),
-                        wide_b.as_ref().unwrap_or(&fb.surface),
-                        (
-                            window_a.filter(|_| wide_a.is_none()),
-                            window_b.filter(|_| wide_b.is_none()),
-                        ),
-                        options,
-                        tol,
-                    )?
-                } else {
-                    met
+                SurfaceIntersection::Along(found)
+            }
+        } else {
+            let solve = || {
+                #[cfg(feature = "test-hooks")]
+                {
+                    out.solved += 1;
                 }
+                intersect_surfaces_within(
+                    fa.surface,
+                    fb.surface,
+                    (window_a, window_b),
+                    options,
+                    tol,
+                )
             };
-            match met {
-                SurfaceIntersection::Apart => {}
-                SurfaceIntersection::Same => {
-                    // Coincident surfaces offer no section curve. What splits
-                    // each face is the *other* face's boundary. Exact pcurve
-                    // projection carries an edge into the other chart, and
-                    // planes always have one. A curved pair's edge without
-                    // one is carried across coaxial charts, read from the
-                    // owner's own pcurve on the identical chart, or fitted
-                    // by projection, and refused where none of those holds.
-                    out.same_pairs.push((ia, ib));
-                    for (owner_from_a, owner, target_from_a, target, target_face) in
-                        [(false, fb, true, fa, ia), (true, fa, false, fb, ib)]
-                    {
-                        for e in &owner.edges {
-                            // An edge off the target's surface by no more
-                            // than the two faces' stated tolerances lies on
-                            // it, as the contact itself says: its closed-form
-                            // image is read at that looseness when the strict
-                            // one finds it a hair off (a line an edge's slop
-                            // from a cylinder it runs along). The target's
-                            // looseness is its edges' widest.
-                            let slop = target
-                                .edges
-                                .iter()
-                                .map(|t| t.tolerance)
-                                .fold(e.tolerance, f64::max)
-                                .max(owner.tolerance + target.tolerance);
-                            // Imaged over the edge's own range: an arc of a
-                            // periodic circle may run past the turn's end, and
-                            // the image read over the curve's domain stops there.
-                            let exact = ogeom_intersect::exact_pcurve_over(
+            let met = match sections {
+                Sections::Shared(seen) => seen.answer(
+                    ((fa.surface, fb.surface), (window_a, window_b), options, tol),
+                    solve,
+                ),
+                Sections::Once(met_once, (carrier_a, carrier_b)) => {
+                    let once = met_once
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entry((carrier_a, carrier_b, chord.to_bits()))
+                        .or_default()
+                        .clone();
+                    once.get_or_init(solve).clone()
+                }
+            }?;
+            let wide_a = reaching(fa.surface, fb.surface, &met, tol)?;
+            let wide_b = reaching(fb.surface, fa.surface, &met, tol)?;
+            if wide_a.is_some() || wide_b.is_some() {
+                // A stretched cylinder is walked whole: its faces'
+                // window would cut the stretch back off.
+                intersect_surfaces_within(
+                    wide_a.as_ref().unwrap_or(fa.surface),
+                    wide_b.as_ref().unwrap_or(fb.surface),
+                    (
+                        window_a.filter(|_| wide_a.is_none()),
+                        window_b.filter(|_| wide_b.is_none()),
+                    ),
+                    options,
+                    tol,
+                )?
+            } else {
+                met
+            }
+        };
+        match met {
+            SurfaceIntersection::Apart => {}
+            SurfaceIntersection::Same => {
+                // Coincident surfaces offer no section curve. What splits
+                // each face is the *other* face's boundary. Exact pcurve
+                // projection carries an edge into the other chart, and
+                // planes always have one. A curved pair's edge without
+                // one is carried across coaxial charts, read from the
+                // owner's own pcurve on the identical chart, or fitted
+                // by projection, and refused where none of those holds.
+                out.same_pairs.push((UNPLACED, UNPLACED));
+                for (owner_from_a, owner, target_from_a, target) in
+                    [(false, fb, true, fa), (true, fa, false, fb)]
+                {
+                    for e in owner.edges {
+                        // An edge off the target's surface by no more
+                        // than the two faces' stated tolerances lies on
+                        // it, as the contact itself says: its closed-form
+                        // image is read at that looseness when the strict
+                        // one finds it a hair off (a line an edge's slop
+                        // from a cylinder it runs along). The target's
+                        // looseness is its edges' widest.
+                        let slop = target
+                            .edges
+                            .iter()
+                            .map(|t| t.tolerance)
+                            .fold(e.tolerance, f64::max)
+                            .max(owner.tolerance + target.tolerance);
+                        // Imaged over the edge's own range: an arc of a
+                        // periodic circle may run past the turn's end, and
+                        // the image read over the curve's domain stops there.
+                        let exact = ogeom_intersect::exact_pcurve_over(
+                            &e.curve,
+                            e.crange,
+                            target.surface,
+                            tol,
+                        )
+                        .or_else(|| {
+                            if slop <= tol.confusion() {
+                                return None;
+                            }
+                            let loose = tol.read_at(tol.scale() * tol.confusion() / slop).ok()?;
+                            ogeom_intersect::exact_pcurve_over(
                                 &e.curve,
                                 e.crange,
-                                &target.surface,
+                                target.surface,
+                                loose,
+                            )
+                        });
+                        let mut clipped_contact = if exact.is_none()
+                            && !same_chart(owner.surface, target.surface, tol)
+                            && carried_across(
+                                &e.pcurve,
+                                e.prange,
+                                owner.surface,
+                                target.surface,
+                                slop,
                                 tol,
                             )
-                            .or_else(|| {
-                                if slop <= tol.confusion() {
-                                    return None;
-                                }
-                                let loose =
-                                    tol.read_at(tol.scale() * tol.confusion() / slop).ok()?;
-                                ogeom_intersect::exact_pcurve_over(
+                            .is_none()
+                            && projected_into_shared_chart(
+                                &e.curve,
+                                e.crange,
+                                owner.surface,
+                                target.surface,
+                                tol,
+                            )
+                            .is_err()
+                        {
+                            let reach = slop
+                                .max(owner.tolerance + target.tolerance)
+                                .max(tol.confusion() * 1e2);
+                            let stretches =
+                                clipped_into_chart(&e.curve, e.crange, target.surface, reach, tol)?;
+                            // Wholly off the target's window is wholly
+                            // off the target.
+                            if stretches.is_empty() {
+                                continue;
+                            }
+                            stretches
+                        } else {
+                            Vec::new()
+                        };
+                        let clipped = core::mem::take(&mut clipped_contact);
+                        let shared_chart = exact.is_none()
+                            && clipped.is_empty()
+                            && same_chart(owner.surface, target.surface, tol);
+                        // One cylinder on two frames whose fit the
+                        // target's window cannot hold (a converted
+                        // part's short wall against a pad's long one):
+                        // the owner's own pcurve carried across the
+                        // charts exactly.
+                        let carried = if exact.is_none() && clipped.is_empty() && !shared_chart {
+                            carried_across(
+                                &e.pcurve,
+                                e.prange,
+                                owner.surface,
+                                target.surface,
+                                slop,
+                                tol,
+                            )
+                            .filter(|_| {
+                                projected_into_shared_chart(
                                     &e.curve,
                                     e.crange,
-                                    &target.surface,
-                                    loose,
-                                )
-                            });
-                            let mut clipped_contact = if exact.is_none()
-                                && !same_chart(&owner.surface, &target.surface, tol)
-                                && carried_across(
-                                    &e.pcurve,
-                                    e.prange,
-                                    &owner.surface,
-                                    &target.surface,
-                                    slop,
-                                    tol,
-                                )
-                                .is_none()
-                                && projected_into_shared_chart(
-                                    &e.curve,
-                                    e.crange,
-                                    &owner.surface,
-                                    &target.surface,
+                                    owner.surface,
+                                    target.surface,
                                     tol,
                                 )
                                 .is_err()
-                            {
-                                let reach = slop
-                                    .max(owner.tolerance + target.tolerance)
-                                    .max(tol.confusion() * 1e2);
-                                let stretches = clipped_into_chart(
+                            })
+                        } else {
+                            None
+                        };
+                        let images: Vec<(PlanarCurve, (f64, f64), (f64, f64))> = match (
+                            exact,
+                            clipped.is_empty(),
+                            carried,
+                        ) {
+                            (Some(exact), _, _) => vec![(exact, e.crange, e.crange)],
+                            // What the other branches cannot image whole
+                            // but only runs on past the target's window
+                            // is imaged over each stretch it has on the
+                            // window, each its own contact.
+                            (None, false, _) => clipped
+                                .into_iter()
+                                .map(|(pcurve, range)| (pcurve, range, range))
+                                .collect(),
+                            // A fitted edge has no closed-form projection,
+                            // but when the two faces sit on the
+                            // *identical chart*, which is exactly the
+                            // situation `Same` names for the analytics,
+                            // the owner's own stored pcurve already is
+                            // the projection, attached at construction,
+                            // and it travels with its own window the way
+                            // every stored pcurve does.
+                            (None, true, _) if shared_chart => {
+                                vec![(e.pcurve.clone(), e.prange, e.crange)]
+                            }
+                            (None, true, Some(carried)) => vec![(carried, e.prange, e.crange)],
+                            // Two patches that coincide as point sets
+                            // without being one chart (a blend's leg
+                            // on a spline host continued past the
+                            // face, against the face's own patch) get
+                            // the edge fitted by projection into the
+                            // target's chart, same-parameter with the
+                            // edge, the way every reader derives a
+                            // pcurve it was not given.
+                            (None, true, None) => {
+                                let Some(pcurve) = projected_into_shared_chart(
                                     &e.curve,
                                     e.crange,
-                                    &target.surface,
-                                    reach,
+                                    owner.surface,
+                                    target.surface,
                                     tol,
-                                )?;
-                                // Wholly off the target's window is wholly
-                                // off the target.
-                                if stretches.is_empty() {
+                                )?
+                                else {
+                                    // Wholly outside the target's window
+                                    // is wholly outside the target: a
+                                    // blend's run-out past the face it
+                                    // melts with splits nothing there.
+                                    continue;
+                                };
+                                ogeom_core::diag!(
+                                    Channel::Wire,
+                                    "SAME owner {} (from_a {owner_from_a}) edge {} of kind {:?}: {:?} .. {:?} against the other face",
+                                    if owner_from_a { "a" } else { "b" },
+                                    e.node.index(),
+                                    core::mem::discriminant(&*e.curve),
+                                    e.curve.point_at(e.crange.0, tol).ok(),
+                                    e.curve.point_at(e.crange.1, tol).ok()
+                                );
+                                vec![(pcurve, e.crange, e.crange)]
+                            }
+                        };
+                        for (pcurve, prange, crange) in images {
+                            out.contacts.push(ContactRec {
+                                curve: (*e.curve).clone(),
+                                crange,
+                                pcurve,
+                                prange,
+                                node: e.node,
+                                // The contact stands off the target as
+                                // far as the two faces say they may stand
+                                // off their own surfaces, not only its
+                                // edge.
+                                tolerance: e.tolerance.max(owner.tolerance + target.tolerance),
+                                target_from_a,
+                                target_face: UNPLACED,
+                                bound: e.bound,
+                                crossed: false,
+                            });
+                        }
+                    }
+                }
+            }
+            // A touch at a point bounds nothing: no curve to split a
+            // face along, no side that is inside on one hand and
+            // outside on the other. It contributes to the arrangement
+            // exactly what a tangential contact curve does, which is
+            // nothing, and the result carries the touch as the
+            // non-manifold contact it is.
+            SurfaceIntersection::Touching(_) => {}
+            SurfaceIntersection::Along(curves) => {
+                // Two planes all but parallel cross along a line, and on
+                // either side of it stay within tolerance of each other
+                // for a stretch: a block stacked on another and tilted a
+                // hair. An edge of either lying on the other's plane
+                // there splits the other's face as a coincident pair's
+                // edge would, or the two faces walk different splits of
+                // the stretch they share.
+                if let (SurfaceGeometry::Plane(pa), SurfaceGeometry::Plane(pb)) =
+                    (&fa.surface, &fb.surface)
+                {
+                    let (na, nb) = (pa.plane().normal(), pb.plane().normal());
+                    if na.vector().cross(nb.vector()).magnitude() <= 1e-3 {
+                        for (owner, target, target_from_a) in [(fb, fa, true), (fa, fb, false)] {
+                            let SurfaceGeometry::Plane(on) = &target.surface else {
+                                continue;
+                            };
+                            for e in owner.edges {
+                                if !matches!(&*e.curve, Curve::Line(_)) {
                                     continue;
                                 }
-                                stretches
-                            } else {
-                                Vec::new()
-                            };
-                            let clipped = core::mem::take(&mut clipped_contact);
-                            let shared_chart = exact.is_none()
-                                && clipped.is_empty()
-                                && same_chart(&owner.surface, &target.surface, tol);
-                            // One cylinder on two frames whose fit the
-                            // target's window cannot hold (a converted
-                            // part's short wall against a pad's long one):
-                            // the owner's own pcurve carried across the
-                            // charts exactly.
-                            let carried = if exact.is_none() && clipped.is_empty() && !shared_chart
-                            {
-                                carried_across(
-                                    &e.pcurve,
-                                    e.prange,
-                                    &owner.surface,
-                                    &target.surface,
-                                    slop,
-                                    tol,
-                                )
-                                .filter(|_| {
-                                    projected_into_shared_chart(
-                                        &e.curve,
-                                        e.crange,
-                                        &owner.surface,
-                                        &target.surface,
-                                        tol,
-                                    )
-                                    .is_err()
-                                })
-                            } else {
-                                None
-                            };
-                            let images: Vec<(PlanarCurve, (f64, f64), (f64, f64))> = match (
-                                exact,
-                                clipped.is_empty(),
-                                carried,
-                            ) {
-                                (Some(exact), _, _) => vec![(exact, e.crange, e.crange)],
-                                // What the other branches cannot image whole
-                                // but only runs on past the target's window
-                                // is imaged over each stretch it has on the
-                                // window, each its own contact.
-                                (None, false, _) => clipped
-                                    .into_iter()
-                                    .map(|(pcurve, range)| (pcurve, range, range))
-                                    .collect(),
-                                // A fitted edge has no closed-form projection,
-                                // but when the two faces sit on the
-                                // *identical chart*, which is exactly the
-                                // situation `Same` names for the analytics,
-                                // the owner's own stored pcurve already is
-                                // the projection, attached at construction,
-                                // and it travels with its own window the way
-                                // every stored pcurve does.
-                                (None, true, _) if shared_chart => {
-                                    vec![(e.pcurve.clone(), e.prange, e.crange)]
+                                let lies = [e.crange.0, e.crange.1].iter().all(|&t| {
+                                    e.curve
+                                        .point_at(t, tol)
+                                        .is_ok_and(|p| on.plane().distance_to(p) <= tol.confusion())
+                                });
+                                if !lies {
+                                    continue;
                                 }
-                                (None, true, Some(carried)) => vec![(carried, e.prange, e.crange)],
-                                // Two patches that coincide as point sets
-                                // without being one chart (a blend's leg
-                                // on a spline host continued past the
-                                // face, against the face's own patch) get
-                                // the edge fitted by projection into the
-                                // target's chart, same-parameter with the
-                                // edge, the way every reader derives a
-                                // pcurve it was not given.
-                                (None, true, None) => {
-                                    let Some(pcurve) = projected_into_shared_chart(
-                                        &e.curve,
-                                        e.crange,
-                                        &owner.surface,
-                                        &target.surface,
-                                        tol,
-                                    )?
-                                    else {
-                                        // Wholly outside the target's window
-                                        // is wholly outside the target: a
-                                        // blend's run-out past the face it
-                                        // melts with splits nothing there.
-                                        continue;
-                                    };
-                                    ogeom_core::diag!(
-                                        Channel::Wire,
-                                        "SAME owner {} face {} (from_a {owner_from_a}) edge {} of kind {:?}: {:?} .. {:?} against target face {target_face}",
-                                        if owner_from_a { "a" } else { "b" },
-                                        if owner_from_a { ia } else { ib },
-                                        e.node.index(),
-                                        core::mem::discriminant(&*e.curve),
-                                        e.curve.point_at(e.crange.0, tol).ok(),
-                                        e.curve.point_at(e.crange.1, tol).ok()
-                                    );
-                                    vec![(pcurve, e.crange, e.crange)]
-                                }
-                            };
-                            for (pcurve, prange, crange) in images {
+                                let Some(pcurve) =
+                                    ogeom_intersect::exact_pcurve_of(&e.curve, target.surface, tol)
+                                else {
+                                    continue;
+                                };
                                 out.contacts.push(ContactRec {
                                     curve: (*e.curve).clone(),
-                                    crange,
+                                    crange: e.crange,
                                     pcurve,
-                                    prange,
+                                    prange: e.crange,
                                     node: e.node,
-                                    // The contact stands off the target as
-                                    // far as the two faces say they may stand
-                                    // off their own surfaces, not only its
-                                    // edge.
                                     tolerance: e.tolerance.max(owner.tolerance + target.tolerance),
                                     target_from_a,
-                                    target_face,
+                                    target_face: UNPLACED,
                                     bound: e.bound,
                                     crossed: false,
                                 });
@@ -797,446 +1370,372 @@ pub(crate) fn fill(
                         }
                     }
                 }
-                // A touch at a point bounds nothing: no curve to split a
-                // face along, no side that is inside on one hand and
-                // outside on the other. It contributes to the arrangement
-                // exactly what a tangential contact curve does, which is
-                // nothing, and the result carries the touch as the
-                // non-manifold contact it is.
-                SurfaceIntersection::Touching(_) => {}
-                SurfaceIntersection::Along(curves) => {
-                    // Two planes all but parallel cross along a line, and on
-                    // either side of it stay within tolerance of each other
-                    // for a stretch: a block stacked on another and tilted a
-                    // hair. An edge of either lying on the other's plane
-                    // there splits the other's face as a coincident pair's
-                    // edge would, or the two faces walk different splits of
-                    // the stretch they share.
-                    if let (SurfaceGeometry::Plane(pa), SurfaceGeometry::Plane(pb)) =
-                        (&fa.surface, &fb.surface)
+                // Two planes at a small angle that share an edge only to
+                // their points' rounding (a pad's wall standing on a
+                // facet just under the top edge they both hold) cross on
+                // a line the solve places by that rounding over the
+                // angle's sine: microns of slop, tens of microns along.
+                // An edge of either lying on the other's plane to within
+                // the weld distance, and off the solved line by more than
+                // the confusion distance yet no more than that slop
+                // allows, is where they cross: it splits the other face
+                // as a contact, and the solved line, a sliver away from
+                // it, splits nothing. The angle may be well under a
+                // thousandth of a radian (a facet leaning off a wall by
+                // less than its chord sags) where the edge is one both
+                // faces hold and the planes part by more than the weld
+                // distance across the smaller face: the band where they
+                // stand within it of each other runs from the shared
+                // edge, and the face past it lies off the other plane.
+                // Where they never part by that much the faces are one
+                // surface to within the weld, and a contact along one
+                // edge does not settle them.
+                let mut replaced = false;
+                if let (SurfaceGeometry::Plane(pa), SurfaceGeometry::Plane(pb)) =
+                    (&fa.surface, &fb.surface)
+                {
+                    let sine = pa
+                        .plane()
+                        .normal()
+                        .vector()
+                        .cross(pb.plane().normal().vector())
+                        .magnitude();
+                    let lines: Vec<&Curve> = curves
+                        .iter()
+                        .filter(|c| !c.tangential)
+                        .map(|c| &c.curve)
+                        .collect();
+                    let weld = tol.confusion() * 1e2;
+                    let narrow = sine * fa.bound.diagonal().min(fb.bound.diagonal()) > weld;
+                    if (sine > 1e-3 || narrow)
+                        && let [solved] = lines.as_slice()
+                        && matches!(solved, Curve::Line(_))
                     {
-                        let (na, nb) = (pa.plane().normal(), pb.plane().normal());
-                        if na.vector().cross(nb.vector()).magnitude() <= 1e-3 {
-                            for (owner, target, target_from_a, target_face) in
-                                [(fb, fa, true, ia), (fa, fb, false, ib)]
-                            {
-                                let SurfaceGeometry::Plane(on) = &target.surface else {
+                        for (owner, target, target_from_a) in [(fb, fa, true), (fa, fb, false)] {
+                            let SurfaceGeometry::Plane(on) = &target.surface else {
+                                continue;
+                            };
+                            for e in owner.edges {
+                                if !matches!(&*e.curve, Curve::Line(_)) {
+                                    continue;
+                                }
+                                let mut ends = Vec::with_capacity(2);
+                                for t in [e.crange.0, e.crange.1] {
+                                    ends.push(e.curve.point_at(t, tol)?);
+                                }
+                                let stray = ends
+                                    .iter()
+                                    .map(|p| on.plane().distance_to(*p))
+                                    .fold(0.0_f64, f64::max);
+                                if stray > weld {
+                                    continue;
+                                }
+                                let mut off = 0.0_f64;
+                                for p in &ends {
+                                    off = off.max(
+                                        ogeom_algo::project_on_curve(solved, *p, 64, tol)?.distance,
+                                    );
+                                }
+                                // The solve's own slop, the edge's
+                                // stray magnified by the shallow angle;
+                                // a line no further from the edge than
+                                // the edge from the plane is a crossing
+                                // the solve placed well.
+                                if off <= tol.confusion().max(stray * 2.0) || off > weld / sine {
+                                    continue;
+                                }
+                                let Some(pcurve) =
+                                    ogeom_intersect::exact_pcurve_of(&e.curve, target.surface, tol)
+                                else {
                                     continue;
                                 };
-                                for e in &owner.edges {
-                                    if !matches!(&*e.curve, Curve::Line(_)) {
-                                        continue;
-                                    }
-                                    let lies = [e.crange.0, e.crange.1].iter().all(|&t| {
-                                        e.curve.point_at(t, tol).is_ok_and(|p| {
-                                            on.plane().distance_to(p) <= tol.confusion()
-                                        })
-                                    });
-                                    if !lies {
-                                        continue;
-                                    }
-                                    let Some(pcurve) = ogeom_intersect::exact_pcurve_of(
-                                        &e.curve,
-                                        &target.surface,
-                                        tol,
-                                    ) else {
-                                        continue;
-                                    };
-                                    out.contacts.push(ContactRec {
-                                        curve: (*e.curve).clone(),
-                                        crange: e.crange,
-                                        pcurve,
-                                        prange: e.crange,
-                                        node: e.node,
-                                        tolerance: e
-                                            .tolerance
-                                            .max(owner.tolerance + target.tolerance),
-                                        target_from_a,
-                                        target_face,
-                                        bound: e.bound,
-                                        crossed: false,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    // Two planes at a small angle that share an edge only to
-                    // their points' rounding (a pad's wall standing on a
-                    // facet just under the top edge they both hold) cross on
-                    // a line the solve places by that rounding over the
-                    // angle's sine: microns of slop, tens of microns along.
-                    // An edge of either lying on the other's plane to within
-                    // the weld distance, and off the solved line by more than
-                    // the confusion distance yet no more than that slop
-                    // allows, is where they cross: it splits the other face
-                    // as a contact, and the solved line, a sliver away from
-                    // it, splits nothing. The angle may be well under a
-                    // thousandth of a radian (a facet leaning off a wall by
-                    // less than its chord sags) where the edge is one both
-                    // faces hold and the planes part by more than the weld
-                    // distance across the smaller face: the band where they
-                    // stand within it of each other runs from the shared
-                    // edge, and the face past it lies off the other plane.
-                    // Where they never part by that much the faces are one
-                    // surface to within the weld, and a contact along one
-                    // edge does not settle them.
-                    let mut replaced = false;
-                    if let (SurfaceGeometry::Plane(pa), SurfaceGeometry::Plane(pb)) =
-                        (&fa.surface, &fb.surface)
-                    {
-                        let sine = pa
-                            .plane()
-                            .normal()
-                            .vector()
-                            .cross(pb.plane().normal().vector())
-                            .magnitude();
-                        let lines: Vec<&Curve> = curves
-                            .iter()
-                            .filter(|c| !c.tangential)
-                            .map(|c| &c.curve)
-                            .collect();
-                        let weld = tol.confusion() * 1e2;
-                        let narrow = sine * fa.bound.diagonal().min(fb.bound.diagonal()) > weld;
-                        if (sine > 1e-3 || narrow)
-                            && let [solved] = lines.as_slice()
-                            && matches!(solved, Curve::Line(_))
-                        {
-                            for (owner, target, target_from_a, target_face) in
-                                [(fb, fa, true, ia), (fa, fb, false, ib)]
-                            {
-                                let SurfaceGeometry::Plane(on) = &target.surface else {
+                                // Under a thousandth of a radian the
+                                // edge must be one the two faces share:
+                                // an edge of the other face beside it
+                                // end to end, to the weld distance. A
+                                // face whose edge only lies on the
+                                // other's plane there (a block stacked
+                                // on another tilted a hair) truly
+                                // crosses it on the solved line.
+                                if sine <= 1e-3 && !shared_line(&ends, target, weld, tol)? {
                                     continue;
-                                };
-                                for e in &owner.edges {
-                                    if !matches!(&*e.curve, Curve::Line(_)) {
-                                        continue;
-                                    }
-                                    let mut ends = Vec::with_capacity(2);
-                                    for t in [e.crange.0, e.crange.1] {
-                                        ends.push(e.curve.point_at(t, tol)?);
-                                    }
-                                    let stray = ends
-                                        .iter()
-                                        .map(|p| on.plane().distance_to(*p))
-                                        .fold(0.0_f64, f64::max);
-                                    if stray > weld {
-                                        continue;
-                                    }
-                                    let mut off = 0.0_f64;
-                                    for p in &ends {
-                                        off = off.max(
-                                            ogeom_algo::project_on_curve(solved, *p, 64, tol)?
-                                                .distance,
-                                        );
-                                    }
-                                    // The solve's own slop, the edge's
-                                    // stray magnified by the shallow angle;
-                                    // a line no further from the edge than
-                                    // the edge from the plane is a crossing
-                                    // the solve placed well.
-                                    if off <= tol.confusion().max(stray * 2.0) || off > weld / sine
-                                    {
-                                        continue;
-                                    }
-                                    let Some(pcurve) = ogeom_intersect::exact_pcurve_of(
-                                        &e.curve,
-                                        &target.surface,
-                                        tol,
-                                    ) else {
-                                        continue;
-                                    };
-                                    // Under a thousandth of a radian the
-                                    // edge must be one the two faces share:
-                                    // an edge of the other face beside it
-                                    // end to end, to the weld distance. A
-                                    // face whose edge only lies on the
-                                    // other's plane there (a block stacked
-                                    // on another tilted a hair) truly
-                                    // crosses it on the solved line.
-                                    if sine <= 1e-3 && !shared_line(&ends, target, weld, tol)? {
-                                        continue;
-                                    }
-                                    replaced = true;
-                                    // All but parallel, an edge on the
-                                    // other's plane to the confusion
-                                    // distance is a contact already.
-                                    if sine <= 1e-3 && stray <= tol.confusion() {
-                                        continue;
-                                    }
-                                    out.contacts.push(ContactRec {
-                                        curve: (*e.curve).clone(),
-                                        crange: e.crange,
-                                        pcurve,
-                                        prange: e.crange,
-                                        node: e.node,
-                                        tolerance: e
-                                            .tolerance
-                                            .max(owner.tolerance + target.tolerance),
-                                        target_from_a,
-                                        target_face,
-                                        bound: e.bound,
-                                        crossed: false,
-                                    });
                                 }
-                            }
-                        }
-                    }
-                    // A face whose outline lies on one side of the other's
-                    // plane, to rounding, does not cross it, and their
-                    // planes' line splits neither face. Where the two stand
-                    // all but parallel (a corner facet meeting a wall only at
-                    // a vertex and leaning off it by less than its points'
-                    // rounding over its height) the solve places that line by
-                    // the rounding over the angle's sine, across the facet a
-                    // tenth of a millimetre from the vertex. At a wider angle
-                    // a face touching the plane only at corners gives a line
-                    // along its own edge to within the rounding (a facet's
-                    // side edge beside the next wall), a stub the arrangement
-                    // cannot tell from the edge. An edge lying in the plane is
-                    // where the faces meet: all but parallel the edge is a
-                    // contact already (above), and at a wider angle the line
-                    // stays.
-                    if !replaced
-                        && let (SurfaceGeometry::Plane(pa), SurfaceGeometry::Plane(pb)) =
-                            (&fa.surface, &fb.surface)
-                    {
-                        let sine = pa
-                            .plane()
-                            .normal()
-                            .vector()
-                            .cross(pb.plane().normal().vector())
-                            .magnitude();
-                        for (face, plane) in [(fa, pb.plane()), (fb, pa.plane())] {
-                            if let Some(edge_in) = one_side_of(face, plane, tol)?
-                                && (sine <= 1e-3 || !edge_in)
-                            {
                                 replaced = true;
+                                // All but parallel, an edge on the
+                                // other's plane to the confusion
+                                // distance is a contact already.
+                                if sine <= 1e-3 && stray <= tol.confusion() {
+                                    continue;
+                                }
+                                out.contacts.push(ContactRec {
+                                    curve: (*e.curve).clone(),
+                                    crange: e.crange,
+                                    pcurve,
+                                    prange: e.crange,
+                                    node: e.node,
+                                    tolerance: e.tolerance.max(owner.tolerance + target.tolerance),
+                                    target_from_a,
+                                    target_face: UNPLACED,
+                                    bound: e.bound,
+                                    crossed: false,
+                                });
                             }
                         }
                     }
-                    // Where one curve has no chart image, the pair is
-                    // marched whole, every branch at once: the sections its
-                    // other curves already gave are replaced by the marched
-                    // set, and the curves after it add no more, while its
-                    // tangential contacts are still kept.
-                    let before = out.sections.len();
-                    let mut marched = false;
-                    for sc in curves {
-                        // A tangential curve is contact, not crossing: the
-                        // two faces meet along it and neither passes
-                        // through the other, so it is set aside from the
-                        // arrangement entirely and kept for the consumers
-                        // that draw contact rather than classify by it.
-                        if sc.tangential {
-                            if let (Some(pa), Some(pb)) = (sc.on_a, sc.on_b) {
-                                out.tangents.push(TangentRec {
+                }
+                // A face whose outline lies on one side of the other's
+                // plane, to rounding, does not cross it, and their
+                // planes' line splits neither face. Where the two stand
+                // all but parallel (a corner facet meeting a wall only at
+                // a vertex and leaning off it by less than its points'
+                // rounding over its height) the solve places that line by
+                // the rounding over the angle's sine, across the facet a
+                // tenth of a millimetre from the vertex. At a wider angle
+                // a face touching the plane only at corners gives a line
+                // along its own edge to within the rounding (a facet's
+                // side edge beside the next wall), a stub the arrangement
+                // cannot tell from the edge. An edge lying in the plane is
+                // where the faces meet: all but parallel the edge is a
+                // contact already (above), and at a wider angle the line
+                // stays.
+                if !replaced
+                    && let (SurfaceGeometry::Plane(pa), SurfaceGeometry::Plane(pb)) =
+                        (&fa.surface, &fb.surface)
+                {
+                    let sine = pa
+                        .plane()
+                        .normal()
+                        .vector()
+                        .cross(pb.plane().normal().vector())
+                        .magnitude();
+                    for (face, plane) in [(fa, pb.plane()), (fb, pa.plane())] {
+                        if let Some(edge_in) = one_side_of(face, plane, tol)?
+                            && (sine <= 1e-3 || !edge_in)
+                        {
+                            replaced = true;
+                        }
+                    }
+                }
+                // Where one curve has no chart image, the pair is
+                // marched whole, every branch at once: the sections its
+                // other curves already gave are replaced by the marched
+                // set, and the curves after it add no more, while its
+                // tangential contacts are still kept.
+                let before = out.sections.len();
+                let mut marched = false;
+                for sc in curves {
+                    // A tangential curve is contact, not crossing: the
+                    // two faces meet along it and neither passes
+                    // through the other, so it is set aside from the
+                    // arrangement entirely and kept for the consumers
+                    // that draw contact rather than classify by it.
+                    if sc.tangential {
+                        if let (Some(pa), Some(pb)) = (sc.on_a, sc.on_b) {
+                            out.tangents.push(TangentRec {
+                                curve: sc.curve,
+                                pc_a: pa,
+                                pc_b: pb,
+                                face_a: UNPLACED,
+                                face_b: UNPLACED,
+                            });
+                        }
+                        continue;
+                    }
+                    if marched || replaced {
+                        continue;
+                    }
+                    // A section can be no longer than a turn round the
+                    // faces it cuts or round its own extent: a marched
+                    // trace that wanders off beside a chart's pole comes
+                    // back many times the length of the circle it stands
+                    // for, faithfully fitted. That is no section, and is
+                    // refused by name. A whole loop of two surfaces
+                    // meeting all the way round, faces cutting only an
+                    // arc of it, is one turn round its own extent.
+                    if !sc.exact {
+                        let (length, reach) = length_and_reach(&sc.curve, tol)?;
+                        let turn = 4.0 * fa.bound.diagonal().max(fb.bound.diagonal()).max(reach);
+                        ogeom_core::diag!(
+                            Channel::Wire,
+                            "SECTION CHECK exact {} closed {} length {length:.4} turn {turn:.4} tol {:.2e}",
+                            sc.exact,
+                            sc.closed,
+                            sc.tolerance
+                        );
+                        if length > turn {
+                            ogeom_bail!(
+                                NotDone,
+                                "a marched section of length {length} runs beyond a turn \
+                             round the faces it cuts ({turn}); its trace wandered \
+                             beside a chart's pole; see docs/CAPABILITIES.md, bool.booleans"
+                            );
+                        }
+                    }
+                    match (sc.on_a.clone(), sc.on_b.clone()) {
+                        (Some(pa), Some(pb)) => {
+                            // A marched section's ends snapped onto a
+                            // vertex both surfaces pass through, where
+                            // the marcher stopped short of it.
+                            let (curve, pa, pb, moved) = if sc.exact || sc.closed {
+                                (sc.curve, pa, pb, 0.0)
+                            } else {
+                                snapped_to_vertices(fa, fb, sc.curve, pa, pb, tol)?
+                            };
+                            out.sections.push(SectionRec {
+                                curve,
+                                pc_a: pa,
+                                pc_b: pb,
+                                face_a: UNPLACED,
+                                face_b: UNPLACED,
+                                closed: sc.closed,
+                                tolerance: sc.tolerance.max(moved),
+                            });
+                        }
+                        _ => {
+                            // A section running through a chart
+                            // degeneracy (a plane cutting a ball on its
+                            // own axis meets it at both poles) has no
+                            // single chart image, because the longitude
+                            // jumps half a turn there. Each piece
+                            // *between* the poles does have one, and it
+                            // is exact. Split first. March only if that
+                            // fails.
+                            if let Some(split) = split_at_degeneracies(&sc.curve, fa, fb, tol)? {
+                                for (curve, pa, pb) in split {
+                                    out.sections.push(SectionRec {
+                                        curve,
+                                        pc_a: pa,
+                                        pc_b: pb,
+                                        face_a: UNPLACED,
+                                        face_b: UNPLACED,
+                                        closed: false,
+                                        tolerance: 0.0,
+                                    });
+                                }
+                                continue;
+                            }
+                            // An exact curve whose projection has no
+                            // closed form keeps its exactness and has
+                            // its chart image fitted: the curve's own
+                            // points inverted on the surface, read in
+                            // the chart, fitted at the curve's own
+                            // parameters: a plane's circle passing
+                            // beside a sphere chart's pole, whose image
+                            // swings fast but is a curve all the same.
+                            // Marching the pair instead wanders beside
+                            // the pole.
+                            let image = |surface: &SurfaceGeometry,
+                                     have: Option<&PlanarCurve>|
+                         -> OgeomResult<Option<(PlanarCurve, f64)>> {
+                            if let Some(pc) = have {
+                                return Ok(Some((pc.clone(), 0.0)));
+                            }
+                            fitted_image(&sc.curve, surface, options.tolerance, hug_share, tol)
+                        };
+                            if let (Some((pa, ea)), Some((pb, eb))) = (
+                                image(fa.surface, sc.on_a.as_ref())?,
+                                image(fb.surface, sc.on_b.as_ref())?,
+                            ) {
+                                out.sections.push(SectionRec {
                                     curve: sc.curve,
                                     pc_a: pa,
                                     pc_b: pb,
-                                    face_a: ia,
-                                    face_b: ib,
+                                    face_a: UNPLACED,
+                                    face_b: UNPLACED,
+                                    closed: sc.closed,
+                                    tolerance: sc.tolerance.max(ea).max(eb),
                                 });
+                                continue;
                             }
-                            continue;
-                        }
-                        if marched || replaced {
-                            continue;
-                        }
-                        // A section can be no longer than a turn round the
-                        // faces it cuts or round its own extent: a marched
-                        // trace that wanders off beside a chart's pole comes
-                        // back many times the length of the circle it stands
-                        // for, faithfully fitted. That is no section, and is
-                        // refused by name. A whole loop of two surfaces
-                        // meeting all the way round, faces cutting only an
-                        // arc of it, is one turn round its own extent.
-                        if !sc.exact {
-                            let (length, reach) = length_and_reach(&sc.curve, tol)?;
-                            let turn =
-                                4.0 * fa.bound.diagonal().max(fb.bound.diagonal()).max(reach);
+                            // No image fits: march the pair instead, so
+                            // curve and pcurves are fitted *together*.
                             ogeom_core::diag!(
                                 Channel::Wire,
-                                "SECTION CHECK faces {ia}/{ib} exact {} closed {} length {length:.4} turn {turn:.4} tol {:.2e}",
-                                sc.exact,
-                                sc.closed,
-                                sc.tolerance
+                                "MARCH PAIR a {:?} b {:?} admitted {admitted}",
+                                core::mem::discriminant(fa.surface),
+                                core::mem::discriminant(fb.surface)
                             );
-                            if length > turn {
-                                ogeom_bail!(
-                                    NotDone,
-                                    "a marched section of length {length} runs beyond a turn \
-                                 round the faces it cuts ({turn}); its trace wandered \
-                                 beside a chart's pole; see docs/CAPABILITIES.md, bool.booleans"
-                                );
-                            }
-                        }
-                        match (sc.on_a.clone(), sc.on_b.clone()) {
-                            (Some(pa), Some(pb)) => {
-                                // A marched section's ends snapped onto a
-                                // vertex both surfaces pass through, where
-                                // the marcher stopped short of it.
-                                let (curve, pa, pb, moved) = if sc.exact || sc.closed {
-                                    (sc.curve, pa, pb, 0.0)
-                                } else {
-                                    snapped_to_vertices(fa, fb, sc.curve, pa, pb, tol)?
-                                };
-                                out.sections.push(SectionRec {
-                                    curve,
-                                    pc_a: pa,
-                                    pc_b: pb,
-                                    face_a: ia,
-                                    face_b: ib,
-                                    closed: sc.closed,
-                                    tolerance: sc.tolerance.max(moved),
-                                });
-                            }
-                            _ => {
-                                // A section running through a chart
-                                // degeneracy (a plane cutting a ball on its
-                                // own axis meets it at both poles) has no
-                                // single chart image, because the longitude
-                                // jumps half a turn there. Each piece
-                                // *between* the poles does have one, and it
-                                // is exact. Split first. March only if that
-                                // fails.
-                                if let Some(split) = split_at_degeneracies(&sc.curve, fa, fb, tol)?
-                                {
-                                    for (curve, pa, pb) in split {
-                                        out.sections.push(SectionRec {
-                                            curve,
-                                            pc_a: pa,
-                                            pc_b: pb,
-                                            face_a: ia,
-                                            face_b: ib,
-                                            closed: false,
-                                            tolerance: 0.0,
-                                        });
-                                    }
-                                    continue;
-                                }
-                                // An exact curve whose projection has no
-                                // closed form keeps its exactness and has
-                                // its chart image fitted: the curve's own
-                                // points inverted on the surface, read in
-                                // the chart, fitted at the curve's own
-                                // parameters: a plane's circle passing
-                                // beside a sphere chart's pole, whose image
-                                // swings fast but is a curve all the same.
-                                // Marching the pair instead wanders beside
-                                // the pole.
-                                let image = |surface: &SurfaceGeometry,
-                                         have: Option<&PlanarCurve>|
-                             -> OgeomResult<Option<(PlanarCurve, f64)>> {
-                                if let Some(pc) = have {
-                                    return Ok(Some((pc.clone(), 0.0)));
-                                }
-                                fitted_image(&sc.curve, surface, options.tolerance, hug_share, tol)
+                            out.sections.truncate(before);
+                            marched = true;
+                            let shared = if admitted {
+                                fa.bound.intersection(fb.bound)
+                            } else {
+                                // Audit only: disjoint bounds have no
+                                // window, and an empty window would mask
+                                // the very miss being hunted.
+                                fa.bound.union(fb.bound)
                             };
-                                if let (Some((pa, ea)), Some((pb, eb))) = (
-                                    image(&fa.surface, sc.on_a.as_ref())?,
-                                    image(&fb.surface, sc.on_b.as_ref())?,
-                                ) {
-                                    out.sections.push(SectionRec {
-                                        curve: sc.curve,
-                                        pc_a: pa,
-                                        pc_b: pb,
-                                        face_a: ia,
-                                        face_b: ib,
-                                        closed: sc.closed,
-                                        tolerance: sc.tolerance.max(ea).max(eb),
-                                    });
-                                    continue;
+                            let (wa, wb) = (
+                                windowed_to(fa.surface, &shared),
+                                windowed_to(fb.surface, &shared),
+                            );
+                            #[cfg(feature = "test-hooks")]
+                            {
+                                out.marched += 1;
+                            }
+                            let (marched, pole_reach) = march_pair(&wa, &wb, &options, tol)?;
+                            for fitted in marched {
+                                // The same two refusals the intersector's
+                                // own marched sections meet: a fit a
+                                // thousand chords off its trace, and a
+                                // trace longer than a turn round the
+                                // faces. A plane's circle passing beside
+                                // a sphere chart's pole marches both
+                                // ways, and stated as data either welds
+                                // the tool into a point.
+                                let budget =
+                                    (options.marching.chord * 1e3).max(options.tolerance * 1e3);
+                                if fitted.fit_error > budget {
+                                    ogeom_bail!(
+                                        NotDone,
+                                        "a marched section's fit misses its trace by {} \
+                                     against a chord of {}; a branch passing beside a \
+                                     chart's pole fits nothing yet; see docs/CAPABILITIES.md, \
+                                     boolean.general",
+                                        fitted.fit_error,
+                                        options.marching.chord
+                                    );
                                 }
-                                // No image fits: march the pair instead, so
-                                // curve and pcurves are fitted *together*.
-                                ogeom_core::diag!(
-                                    Channel::Wire,
-                                    "MARCH PAIR faces {ia}/{ib} a {:?} b {:?} admitted {admitted}",
-                                    core::mem::discriminant(&fa.surface),
-                                    core::mem::discriminant(&fb.surface)
-                                );
-                                out.sections.truncate(before);
-                                marched = true;
-                                let shared = if admitted {
-                                    fa.bound.intersection(&fb.bound)
-                                } else {
-                                    // Audit only: disjoint bounds have no
-                                    // window, and an empty window would mask
-                                    // the very miss being hunted.
-                                    fa.bound.union(&fb.bound)
-                                };
-                                let (wa, wb) = (
-                                    windowed_to(&fa.surface, &shared),
-                                    windowed_to(&fb.surface, &shared),
-                                );
-                                #[cfg(feature = "test-hooks")]
-                                {
-                                    out.marched += 1;
+                                let curve: Curve = fitted.curve.into();
+                                let (length, reach) = length_and_reach(&curve, tol)?;
+                                let turn =
+                                    4.0 * fa.bound.diagonal().max(fb.bound.diagonal()).max(reach);
+                                if length > turn {
+                                    ogeom_bail!(
+                                        NotDone,
+                                        "a marched section of length {length} runs beyond a \
+                                     turn round the faces it cuts ({turn}); its trace \
+                                     wandered beside a chart's pole; see docs/CAPABILITIES.md, \
+                                     boolean.general"
+                                    );
                                 }
-                                let (marched, pole_reach) = march_pair(&wa, &wb, &options, tol)?;
-                                for fitted in marched {
-                                    // The same two refusals the intersector's
-                                    // own marched sections meet: a fit a
-                                    // thousand chords off its trace, and a
-                                    // trace longer than a turn round the
-                                    // faces. A plane's circle passing beside
-                                    // a sphere chart's pole marches both
-                                    // ways, and stated as data either welds
-                                    // the tool into a point.
-                                    let budget =
-                                        (options.marching.chord * 1e3).max(options.tolerance * 1e3);
-                                    if fitted.fit_error > budget {
-                                        ogeom_bail!(
-                                            NotDone,
-                                            "a marched section's fit misses its trace by {} \
-                                         against a chord of {}; a branch passing beside a \
-                                         chart's pole fits nothing yet; see docs/CAPABILITIES.md, \
-                                         boolean.general",
-                                            fitted.fit_error,
-                                            options.marching.chord
-                                        );
-                                    }
-                                    let curve: Curve = fitted.curve.into();
-                                    let (length, reach) = length_and_reach(&curve, tol)?;
-                                    let turn = 4.0
-                                        * fa.bound.diagonal().max(fb.bound.diagonal()).max(reach);
-                                    if length > turn {
-                                        ogeom_bail!(
-                                            NotDone,
-                                            "a marched section of length {length} runs beyond a \
-                                         turn round the faces it cuts ({turn}); its trace \
-                                         wandered beside a chart's pole; see docs/CAPABILITIES.md, \
-                                         boolean.general"
-                                        );
-                                    }
-                                    out.sections.push(SectionRec {
-                                        // A branch cut at a pole of either
-                                        // chart ends on it twice, its images
-                                        // apart there: closed in space, open
-                                        // in the charts.
-                                        closed: curve.is_closed(tol)
-                                            && !on_a_chart_pole(&curve, [&wa, &wb], tol)?,
-                                        // Cut at a pole within a reach, the
-                                        // trace passes the pole up to that
-                                        // reach off the truth.
-                                        tolerance: (options.marching.chord + fitted.fit_error)
-                                            .max(pole_reach),
-                                        curve,
-                                        pc_a: fitted.on_a.into(),
-                                        pc_b: fitted.on_b.into(),
-                                        face_a: ia,
-                                        face_b: ib,
-                                    });
-                                }
+                                out.sections.push(SectionRec {
+                                    // A branch cut at a pole of either
+                                    // chart ends on it twice, its images
+                                    // apart there: closed in space, open
+                                    // in the charts.
+                                    closed: curve.is_closed(tol)
+                                        && !on_a_chart_pole(&curve, [&wa, &wb], tol)?,
+                                    // Cut at a pole within a reach, the
+                                    // trace passes the pole up to that
+                                    // reach off the truth.
+                                    tolerance: (options.marching.chord + fitted.fit_error)
+                                        .max(pole_reach),
+                                    curve,
+                                    pc_a: fitted.on_a.into(),
+                                    pc_b: fitted.on_b.into(),
+                                    face_a: UNPLACED,
+                                    face_b: UNPLACED,
+                                });
                             }
                         }
                     }
                 }
             }
+        }
 
-            Ok(out)
-        },
-    );
+        Ok(out)
+    }
     // An edge two faces of one solid hold, both lying on the other solid's
     // face (a top split in two by a fuse), is carried onto that face once
     // per holder; the second copy is the same strand, which the
@@ -1268,6 +1767,7 @@ pub(crate) fn fill(
         work::add(|w| {
             w.marched_pairs += pair.marched;
             w.sections_solved += pair.solved;
+            w.pairs_shared += pair.shared;
         });
     }
     for section in &mut sections {
@@ -1315,7 +1815,7 @@ pub(crate) fn fill(
             }
         }
         lines.extend(face.pole_rows(tol)?);
-        weld_outline_ends(&mut lines, face, tol);
+        weld_outline_ends(&mut lines, face.read(), tol);
         bridge_outline_gaps(&mut lines, param_snap(&face.surface, tol));
         Ok(lines)
     };
@@ -4030,8 +4530,8 @@ pub(crate) fn fill(
 /// pretending to be exact.
 pub(crate) fn split_at_degeneracies(
     curve: &Curve,
-    fa: &GFace,
-    fb: &GFace,
+    fa: FaceRead<'_>,
+    fb: FaceRead<'_>,
     tol: Tolerances,
 ) -> OgeomResult<Option<Vec<(Curve, PlanarCurve, PlanarCurve)>>> {
     let mut stops: Vec<f64> = Vec::new();
@@ -4043,7 +4543,7 @@ pub(crate) fn split_at_degeneracies(
     // collapses whether or not the face's trim reaches there.
     let mut candidates: Vec<Point> = Vec::new();
     for face in [fa, fb] {
-        for pole in &face.poles {
+        for pole in face.poles {
             candidates.push(pole.point);
         }
         match &face.surface {
@@ -4113,8 +4613,8 @@ pub(crate) fn split_at_degeneracies(
             continue;
         }
         let (Some(pa), Some(pb)) = (
-            ogeom_intersect::exact_pcurve_over(curve, (lo, hi), &fa.surface, tol),
-            ogeom_intersect::exact_pcurve_over(curve, (lo, hi), &fb.surface, tol),
+            ogeom_intersect::exact_pcurve_over(curve, (lo, hi), fa.surface, tol),
+            ogeom_intersect::exact_pcurve_over(curve, (lo, hi), fb.surface, tol),
         ) else {
             return Ok(None);
         };
@@ -4444,7 +4944,12 @@ pub(crate) fn surfaces_stand_apart(
 /// stated tolerance of the other's surface, and a few must, for the answer
 /// to mean anything. A pair that crosses fails at its first sample off the
 /// other.
-pub(crate) fn coincide_as_stated(fa: &GFace, fb: &GFace, as_stated: bool, tol: Tolerances) -> bool {
+pub(crate) fn coincide_as_stated(
+    fa: FaceRead<'_>,
+    fb: FaceRead<'_>,
+    as_stated: bool,
+    tol: Tolerances,
+) -> bool {
     const GRID: usize = 8;
     const EVIDENCE: usize = 4;
     // What the faces state, or the run's own confusion where a fuzzy
@@ -4464,7 +4969,7 @@ pub(crate) fn coincide_as_stated(fa: &GFace, fb: &GFace, as_stated: bool, tol: T
         SurfaceGeometry::Torus(_) => Some(4),
         _ => None,
     };
-    if let (Some(a), Some(b)) = (kind(&fa.surface), kind(&fb.surface))
+    if let (Some(a), Some(b)) = (kind(fa.surface), kind(fb.surface))
         && a != b
     {
         return false;

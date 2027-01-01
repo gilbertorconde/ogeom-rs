@@ -326,7 +326,7 @@ pub(crate) fn round(
         Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
         Err(_) => return Ok(None),
     };
-    match super::guards::solid_fits(model, &built.shape, tol) {
+    match super::guards::built_fits(model, &built, tol) {
         Ok(()) => Ok(Some(built)),
         Err(e @ ogeom_core::OgeomError::Cancelled) => Err(e),
         Err(_) => Ok(None),

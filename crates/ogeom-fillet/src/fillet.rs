@@ -1731,8 +1731,9 @@ fn rounds_by_engine_unplaced(
     edges: &[(Shape, f64)],
     tol: Tolerances,
 ) -> OgeomResult<Option<Built>> {
-    let built =
-        crate::engine::remembering(|| rounds_by_engine_unplaced_routes(model, solid, edges, tol))?;
+    let built = crate::engine::holding(model, solid, |model| {
+        crate::engine::remembering(|| rounds_by_engine_unplaced_routes(model, solid, edges, tol))
+    })?;
     if let Some(result) = &built {
         for (edge, radius) in edges {
             crate::support::check_round_contact(model, solid, edge, *radius, Some(result), tol)?;

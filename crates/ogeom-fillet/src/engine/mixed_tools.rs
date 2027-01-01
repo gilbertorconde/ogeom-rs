@@ -184,7 +184,7 @@ pub(crate) fn blend(
             )?;
         }
     }
-    super::guards::solid_fits(&scratch, &built.shape, tol)?;
+    super::guards::built_fits(&scratch, &built, tol)?;
     *model = scratch;
     Ok(built)
 }
