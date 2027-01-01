@@ -1,0 +1,2 @@
+- **Fixed: a boolean cancelled part way could make every later one on the same solid report `Cancelled`.**
+  - The model keeps what a boolean draws of a solid's faces to tell inside from outside, and a cancel that landed while a face's trim was being drawn was kept as that face's answer. Later booleans on the same unchanged solid that needed the face failed, though nothing had cancelled them. What is drawn while a watch is being cancelled is no longer kept, and the next operation to need it draws it again.
