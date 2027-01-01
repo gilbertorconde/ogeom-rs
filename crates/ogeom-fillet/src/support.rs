@@ -99,8 +99,11 @@ pub(crate) fn wires_outer_first(
     tol: Tolerances,
 ) -> OgeomResult<Vec<Shape>> {
     let mut wires = model.children_of(face)?;
-    if let Some(holes) = ogeom_algo::hole_wires(model, face, tol)? {
-        wires.sort_by_key(|w| holes.iter().any(|h| h.is_same(w)));
+    match ogeom_algo::hole_wires(model, face, tol) {
+        Ok(Some(holes)) => wires.sort_by_key(|w| holes.iter().any(|h| h.is_same(w))),
+        // An area the integration does not settle tells nothing apart.
+        Ok(None) | Err(ogeom_core::OgeomError::NotDone(_)) => {}
+        Err(e) => return Err(e),
     }
     Ok(wires)
 }
