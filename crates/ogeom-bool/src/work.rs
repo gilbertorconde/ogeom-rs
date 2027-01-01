@@ -53,6 +53,12 @@ pub struct Work {
     /// Boundaries of one operand prepared to read the other's vertices
     /// against, in asking whether either solid lies within the other.
     pub nesting_boundaries: usize,
+    /// Pairs of strand ends on one face the weld between ends asks
+    /// whether they join.
+    pub weld_pairs: usize,
+    /// Vertices of the face read for those pairs, for whether both ends
+    /// stand within one.
+    pub weld_vertex_reads: usize,
 }
 
 thread_local! {
@@ -73,6 +79,8 @@ thread_local! {
             apart_reruns: 0,
             strand_pairs: 0,
             nesting_boundaries: 0,
+            weld_pairs: 0,
+            weld_vertex_reads: 0,
         })
     };
     static UNSEATED: Cell<bool> = const { Cell::new(false) };

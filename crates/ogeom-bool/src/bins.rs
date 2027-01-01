@@ -9,6 +9,16 @@ use ogeom_math::Point;
 /// cheaper answer.
 const MOST_CELLS: i64 = 512;
 
+/// A reach `r` widened past what rounding takes off a distance computed
+/// at most `r`, as the root of a sum of rounded squares: where that
+/// distance is at most `r`, each axis's exact gap is within `r (1 + 4ε)`
+/// while the squares are normal, and within `r + 2⁻⁵³⁷` where they
+/// underflow. Asked for every entry within this of a point on each axis,
+/// [`Bins::near_into`] returns every entry such a distance can hold.
+pub(crate) fn beyond(r: f64) -> f64 {
+    r + r * 1e-12 + 1e-150
+}
+
 /// Entry indices binned by the cell their point falls in.
 #[derive(Debug)]
 pub(crate) struct Bins {
