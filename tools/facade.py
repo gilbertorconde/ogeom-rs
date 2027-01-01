@@ -40,6 +40,9 @@ INTERNAL: set[str] = {
     "ogeom_algo::hole_wires",
     # The remover checks only faces near a filled patch.
     "ogeom_algo::crossings_of_faces",
+    # The booleans' sew, told which corners a hair apart stay two.
+    "ogeom_algo::KeptApart",
+    "ogeom_algo::sew_around_kept_apart",
     # The core's steps the mesh conversion and the fitting reach from above.
     "ogeom_algo::check_wire",
     "ogeom_algo::edge_spanned_past",

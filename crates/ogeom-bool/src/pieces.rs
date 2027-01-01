@@ -50,6 +50,14 @@ pub(crate) struct GeneralFused {
     /// Junctions several paves describe, each resolved once for every
     /// strand that ends in it.
     pub(crate) junctions: Vec<Junction>,
+    /// Each junction's crossings, by junction, where the run keeps
+    /// crossings of faces apart as two corners (see
+    /// [`crate::general_fuse::faces_apart`]); empty otherwise. Shorter than
+    /// `junctions` where the last ones hold none.
+    pub(crate) crossed: Vec<Vec<Crossing>>,
+    /// What [`crate::general_fuse::faces_apart`] reads of the operands'
+    /// faces, where the run keeps corners apart; empty otherwise.
+    pub(crate) adjacent: crate::general_fuse::Adjacent,
 }
 
 /// One junction the paving found several times over.
@@ -248,7 +256,21 @@ impl Junction {
 /// hold two tight vertices it cannot tell apart. The group then stands for
 /// the wider of them, on it or welded off it.
 pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
+    merge_junctions_apart(junctions, Vec::new(), None).0
+}
+
+/// [`merge_junctions`], each junction with the crossings it holds (see
+/// [`Crossing`]; `crossed` may be shorter than `junctions`, the rest
+/// holding none): two groups are not joined where a crossing of one and a
+/// crossing of the other are two corners by `apart`, and each junction
+/// made is returned with the crossings of its members.
+pub(crate) fn merge_junctions_apart(
+    junctions: Vec<Junction>,
+    mut crossed: Vec<Vec<Crossing>>,
+    apart: Option<TwoCorners<'_>>,
+) -> (Vec<Junction>, Vec<Vec<Crossing>>) {
     let n = junctions.len();
+    crossed.resize_with(n, Vec::new);
     let mut parent: Vec<usize> = (0..n).collect();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
@@ -300,6 +322,27 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
     pairs.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
     let mut vertex_of: Vec<Option<StatedVertex>> = junctions.iter().map(|j| j.vertex).collect();
     let mut members_of: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+    // Each group's members that hold a crossing.
+    let mut crossing_of: Vec<Vec<usize>> = (0..n)
+        .map(|i| {
+            if crossed[i].is_empty() {
+                Vec::new()
+            } else {
+                vec![i]
+            }
+        })
+        .collect();
+    let parted = |x: &[usize], y: &[usize]| {
+        apart.is_some_and(|apart| {
+            x.iter().any(|&i| {
+                y.iter().any(|&j| {
+                    crossed[i]
+                        .iter()
+                        .any(|c| crossed[j].iter().any(|d| apart(c, d)))
+                })
+            })
+        })
+    };
     let claims = |members: &[usize], v: StatedVertex, q: Point| {
         q.distance(v.at) <= v.radius
             || members
@@ -326,6 +369,11 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
             }
             (a, b) => a.or(b),
         };
+        // Two crossings on faces standing apart are two corners, however
+        // the balls about them overlap.
+        if parted(&crossing_of[ri], &crossing_of[rj]) {
+            continue;
+        }
         let (big, small) = if members_of[ri].len() >= members_of[rj].len() {
             (ri, rj)
         } else {
@@ -335,6 +383,8 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
         vertex_of[big] = vertex;
         let moved = core::mem::take(&mut members_of[small]);
         members_of[big].extend(moved);
+        let moved = core::mem::take(&mut crossing_of[small]);
+        crossing_of[big].extend(moved);
     }
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut of_root: Vec<Option<usize>> = vec![None; n];
@@ -367,9 +417,11 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
     // and a centroid off the pole stands off every surface through it,
     // where the chart reads it at no finite parameter.
     let mut out = Vec::with_capacity(groups.len());
+    let mut out_crossed = Vec::with_capacity(groups.len());
     for members in groups {
         if members.len() == 1 {
             out.push(junctions[members[0]]);
+            out_crossed.push(core::mem::take(&mut crossed[members[0]]));
             continue;
         }
         let vertex = vertex_of[root(&mut parent, members[0])];
@@ -412,6 +464,7 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
         }
         if reach > widest * 4.0 {
             out.extend(members.iter().map(|&m| junctions[m]));
+            out_crossed.extend(members.iter().map(|&m| core::mem::take(&mut crossed[m])));
         } else {
             out.push(Junction {
                 at,
@@ -420,9 +473,15 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
                 vertex,
                 found: widest,
             });
+            out_crossed.push(
+                members
+                    .iter()
+                    .flat_map(|&m| core::mem::take(&mut crossed[m]))
+                    .collect(),
+            );
         }
     }
-    out
+    (out, out_crossed)
 }
 
 /// The junctions the paves describe more than once, or more loosely than
@@ -432,15 +491,22 @@ pub(crate) fn pave_junctions(
     gb: &GSolid,
     paves: &ogeom_core::FastMap<EdgeKey, Vec<Pave>>,
     along: &AlongEdges,
+    apart: Option<TwoCorners<'_>>,
+    adjacent: &crate::general_fuse::Adjacent,
     tol: Tolerances,
-) -> OgeomResult<Vec<Junction>> {
+) -> OgeomResult<(Vec<Junction>, Vec<Vec<Crossing>>)> {
     let mut seen: ogeom_core::FastSet<EdgeKey> = ogeom_core::FastSet::default();
     let mut junctions = Vec::new();
-    for e in ga
+    let mut crossed = Vec::new();
+    for (from_a, e) in ga
         .faces
         .iter()
-        .chain(gb.faces.iter())
-        .flat_map(|f| f.edges.iter())
+        .flat_map(|f| f.edges.iter().map(|e| (true, e)))
+        .chain(
+            gb.faces
+                .iter()
+                .flat_map(|f| f.edges.iter().map(|e| (false, e))),
+        )
     {
         if !seen.insert(e.node) {
             continue;
@@ -461,19 +527,51 @@ pub(crate) fn pave_junctions(
         .max(tol.confusion() * 10.0);
         let off = |face, p| off_face(ga, gb, face, p, tol);
         let along = along.get(&e.node).map_or(&[][..], Vec::as_slice);
-        for cluster in cluster_paves(&e.curve, e.crange, e.tolerance, ts, Some(&off), along, tol)? {
-            if cluster.members > 1 || cluster.honesty > tol.confusion() * 1e2 || tolerant {
+        let ends = apart.map_or_else(Vec::new, |_| adjacent.edge_ends(from_a, e.node));
+        let parting = apart.map(|apart| Parting { apart, ends: &ends });
+        for cluster in cluster_paves(
+            &e.curve,
+            e.crange,
+            e.tolerance,
+            ts,
+            Some(&off),
+            along,
+            parting,
+            tol,
+        )? {
+            let gathers =
+                cluster.members > 1 || cluster.honesty > tol.confusion() * 1e2 || tolerant;
+            if gathers || cluster.parted {
+                // A cluster that is a junction only for being parted from a
+                // pave beside it carries its corners and gathers nothing:
+                // it reaches no further than the pave stands from the
+                // point, which the floor would carry onto ends as far off
+                // as the paves it was parted from.
+                let reach = if gathers {
+                    cluster.honesty.max(floor)
+                } else {
+                    cluster.honesty.max(tol.confusion())
+                };
                 junctions.push(Junction {
                     at: cluster.at,
-                    reach: cluster.span + cluster.honesty.max(floor),
+                    reach: cluster.span + reach,
                     onto_vertex: false,
                     vertex: None,
                     found: 0.0,
                 });
+                // The cluster stands on this edge, so it is a corner of
+                // each face holding the edge as well as of the faces its
+                // paves cross: two paves crossing one face on two edges a
+                // layer apart are told apart by the faces of their edges.
+                let mut held = cluster.crossed;
+                if apart.is_some() {
+                    held.extend(adjacent.on_edge(from_a, e.node, cluster.at));
+                }
+                crossed.push(held);
             }
         }
     }
-    Ok(junctions)
+    Ok((junctions, crossed))
 }
 
 /// How long an edge of a face left alone must be, in millimetres: a shorter
@@ -1922,6 +2020,56 @@ pub(crate) fn clear_of(surface: &SurfaceGeometry, p: Point) -> Option<f64> {
         SurfaceGeometry::Torus(s) => s.torus().distance_to(p),
         _ => return None,
     })
+}
+
+/// The origin of an elementary surface's frame; `None` for any other.
+fn origin_of(surface: &SurfaceGeometry) -> Option<Point> {
+    let frame = match surface {
+        SurfaceGeometry::Plane(s) => s.plane().frame(),
+        SurfaceGeometry::Cylinder(s) => s.cylinder().frame(),
+        SurfaceGeometry::Cone(s) => s.cone().frame(),
+        SurfaceGeometry::Sphere(s) => s.sphere().frame(),
+        SurfaceGeometry::Torus(s) => s.torus().frame(),
+        _ => return None,
+    };
+    Some(frame.origin())
+}
+
+/// The largest coordinate of `p`, either way from zero.
+fn largest(p: Point) -> f64 {
+    p.x.abs().max(p.y.abs()).max(p.z.abs())
+}
+
+/// How many times [`off_by_more`] halves Bezier pieces of one patch before
+/// it takes a point as not proven apart.
+const HALVING: usize = 256;
+
+/// Whether every point of `surface` stands farther than `margin` from
+/// `p`, proven: [`clear_of`] for an elementary surface, less the rounding
+/// of reading it at `p`'s coordinates and its origin's; for a B-spline
+/// patch, every knot span's control points, and where they do not prove it
+/// those of the Bezier pieces the span is halved into, at most [`HALVING`]
+/// times (see [`ogeom_geom::SurfaceSeeds::farther_than_halving`]); a trimmed surface
+/// by its basis, which holds every point of it. Any other surface, or a
+/// patch left unproven, is not proven apart.
+pub(crate) fn off_by_more(
+    surface: &SurfaceGeometry,
+    p: Point,
+    margin: f64,
+    tol: Tolerances,
+) -> bool {
+    match surface {
+        SurfaceGeometry::Trimmed(trimmed) => off_by_more(trimmed.basis(), p, margin, tol),
+        SurfaceGeometry::BSpline(_) => ogeom_geom::SurfaceSeeds::spans_of(surface)
+            .is_some_and(|spans| spans.farther_than_halving(surface, p, margin, HALVING, tol)),
+        _ => clear_of(surface, p).is_some_and(|off| {
+            // Each closed form subtracts the surface's origin from `p` and
+            // reads the difference: a few units in the last place of how
+            // far apart the two stand, which 1e-14 of the larger
+            // coordinates of both covers many times over.
+            off > margin + 1e-14 * (1.0 + largest(p) + origin_of(surface).map_or(0.0, largest))
+        }),
+    }
 }
 
 /// An operation run once, and where it refuses, again in three steps. Where

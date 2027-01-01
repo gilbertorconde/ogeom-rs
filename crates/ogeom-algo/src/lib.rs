@@ -155,6 +155,8 @@ pub use sew::{
     Agreement, Sewn, agreeing_orientation, make_wire_unordered, make_wire_welded, order_edges, sew,
     sew_around, sew_around_within, sew_measured, sew_within,
 };
+#[doc(hidden)]
+pub use sew::{KeptApart, sew_around_kept_apart};
 pub use sheet::{SheetDistortion, SheetMethod, SheetPlacement, SurfaceSheet};
 pub use sphere_chart::{POLE_MARGIN, Recharted, rechart_clear_of_poles};
 // The booleans' side of the pole re-chart: the ball operands turned clear

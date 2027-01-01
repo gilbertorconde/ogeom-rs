@@ -1248,7 +1248,7 @@ pub(crate) fn touch_spread(
 /// cluster over looser ones: where a marched section ends a few microns off
 /// a point two edges cross at, the edges split at that crossing, not at the
 /// march's end. A looser pave never takes over from the first.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct PaveCluster {
     /// The representative parameter: the cluster's first pave, or its most
     /// honest one known to within the edge's floor, or the nearest approach
@@ -1262,8 +1262,49 @@ pub(crate) struct PaveCluster {
     pub(crate) honesty: f64,
     /// How many paves the cluster holds.
     pub(crate) members: usize,
+    /// The members a section of a face across the edge crossed it at.
+    pub(crate) crossed: Vec<Crossing>,
+    /// Whether a crossing beside it was kept apart from it by
+    /// [`TwoCorners`]: the two stand as two junctions, each owning its own
+    /// span, and every strand end between names the nearer.
+    pub(crate) parted: bool,
 }
 
+/// A corner a junction or a strand end stands for, on one face: where a
+/// section of a face of the other solid crossed an edge, or a vertex or a
+/// point of an edge of the face's own solid.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Crossing {
+    /// The face, as [`Pave::across`] names it: whether of the first solid,
+    /// and its index there.
+    pub(crate) face: (bool, usize),
+    /// Where the corner stands.
+    pub(crate) at: Point,
+    /// How far off the face's surface the corner may stand: a crossing's
+    /// honesty. `None` for a vertex or a point of an edge, which stands
+    /// where its solid puts it, as far off the surface as it is measured to.
+    pub(crate) honesty: Option<f64>,
+}
+
+/// Whether two corners are two however near they stand, the faces they lie
+/// on standing farther apart there than those faces state (see
+/// [`crate::general_fuse::faces_apart`]).
+pub(crate) type TwoCorners<'f> = &'f (dyn Fn(&Crossing, &Crossing) -> bool + Sync);
+
+/// What [`cluster_paves`] keeps apart where every feature is one only
+/// within what it states: two corners [`TwoCorners`] parts, and a pave
+/// from the edge's end vertex where the two are parted, `ends` naming each
+/// end vertex as a corner of every face holding it.
+#[derive(Clone, Copy)]
+pub(crate) struct Parting<'f> {
+    pub(crate) apart: TwoCorners<'f>,
+    pub(crate) ends: &'f [Crossing],
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the edge, its paves and what they are read against"
+)]
 pub(crate) fn cluster_paves(
     curve: &Curve,
     crange: (f64, f64),
@@ -1271,8 +1312,10 @@ pub(crate) fn cluster_paves(
     paves: &[Pave],
     off: Option<OffFace<'_>>,
     along: Along<'_>,
+    parting: Option<Parting<'_>>,
     tol: Tolerances,
 ) -> OgeomResult<Vec<PaveCluster>> {
+    let apart = parting.map(|p| p.apart);
     let mut ts: Vec<Pave> = paves
         .iter()
         .copied()
@@ -1290,7 +1333,9 @@ pub(crate) fn cluster_paves(
     let floor = edge_tolerance.max(tol.confusion() * 10.0);
     // A pave within the edge's honesty of its own end *is* the end: split
     // there, the sliver between them is dust one face keeps and the
-    // face across the edge drops, and the sew finds it used once.
+    // face across the edge drops, and the sew finds it used once. Not a
+    // crossing on a face standing apart from one the end vertex bounds:
+    // that crossing is a corner of its own, a layer off the vertex.
     let ends = [
         curve.point_at(crange.0, tol)?,
         curve.point_at(crange.1, tol)?,
@@ -1304,28 +1349,50 @@ pub(crate) fn cluster_paves(
     let mut speaking: Option<f64> = None;
     for pave in ts {
         let at = curve.point_at(pave.t, tol)?;
-        if ends
-            .iter()
-            .any(|e| e.distance(at) <= floor.max(pave.honesty))
-        {
+        // A crossing on a face standing apart from one a member crosses on
+        // is a corner of its own, however near: joined, the two faces
+        // would meet at one vertex across a layer thicker than they state,
+        // which only the edge's own tolerance allows.
+        let crossing = pave.across.map(|face| Crossing {
+            face,
+            at,
+            honesty: Some(pave.honesty),
+        });
+        let within = floor.max(pave.honesty);
+        let off_end = |end: &Point| {
+            matches!((parting, &crossing), (Some(parting), Some(crossing))
+            if parting.ends.iter().any(|corner| {
+                corner.at.distance(*end) <= within && (parting.apart)(corner, crossing)
+            }))
+        };
+        if ends.iter().any(|e| e.distance(at) <= within && !off_end(e)) {
             continue;
         }
+        let parted = match (apart, &crossing, clusters.last_mut()) {
+            (Some(apart), Some(crossing), Some(cluster)) if prev.is_some() => {
+                let parted = cluster.crossed.iter().any(|member| apart(member, crossing));
+                cluster.parted |= parted;
+                parted
+            }
+            _ => false,
+        };
         // Two crossings each known to within its honesty are one point
         // where they stand no further apart than both together. Two
         // crossings of a loose edge within their spreads are one junction
         // too, while every member stands within those spreads of the new
         // one: a series of shallow crossings, each within its spread of the
         // last, does not chain into a junction longer than the spreads.
-        let joined = prev.is_some_and(|(held, last): (Point, Pave)| {
-            let apart = held.distance(at);
-            apart <= floor.max(last.honesty + pave.honesty)
-                || (apart <= last.spread + pave.spread
-                    && held_at
-                        .iter()
-                        .all(|p| p.distance(at) <= last.spread + pave.spread))
-        });
+        let joined = !parted
+            && prev.is_some_and(|(held, last): (Point, Pave)| {
+                let apart = held.distance(at);
+                apart <= floor.max(last.honesty + pave.honesty)
+                    || (apart <= last.spread + pave.spread
+                        && held_at
+                            .iter()
+                            .all(|p| p.distance(at) <= last.spread + pave.spread))
+            });
         let touch = match (prev, off) {
-            (Some((held, last)), Some(off)) if !joined => grazed(
+            (Some((held, last)), Some(off)) if !joined && !parted => grazed(
                 curve,
                 (held, last),
                 (at, pave),
@@ -1355,6 +1422,7 @@ pub(crate) fn cluster_paves(
                 .fold(0.0, f64::max);
             cluster.honesty = cluster.honesty.max(pave.honesty);
             cluster.members += 1;
+            cluster.crossed.extend(crossing);
         } else {
             held_at.clear();
             held_at.push(at);
@@ -1365,6 +1433,8 @@ pub(crate) fn cluster_paves(
                 span: 0.0,
                 honesty: pave.honesty,
                 members: 1,
+                crossed: crossing.into_iter().collect(),
+                parted,
             });
         }
         prev = Some((at, pave));

@@ -7,6 +7,9 @@ use super::*;
 /// have snapped it onto, and that vertex.
 pub(crate) type KeptApart = std::sync::Mutex<Vec<(Point, Point)>>;
 
+/// A junction and the crossings it holds (see [`Crossing`]).
+type Held = (Junction, Vec<Crossing>);
+
 /// The general fuse of two solids. With `apart`, a crossing a touch would
 /// snap onto a corner vertex is kept where the edge pierces the other face
 /// (see [`fill`]), and each such crossing is added to `apart` as soon as
@@ -185,7 +188,15 @@ fn fused_as(
         }
     }
     let along = crossed_along(&contacts);
-    let mut junctions = pave_junctions(&ga, &gb, &paves, &along, tol)?;
+    let adjacent = if stated {
+        Adjacent::new(&ga, &gb, &sections, &tangents, &contacts)
+    } else {
+        Adjacent::default()
+    };
+    let apart_of = |c: &Crossing, d: &Crossing| faces_apart(&ga, &gb, &adjacent, None, c, d, tol);
+    let apart: Option<TwoCorners<'_>> = stated.then_some(&apart_of);
+    let (mut junctions, mut crossed) =
+        pave_junctions(&ga, &gb, &paves, &along, apart, &adjacent, tol)?;
     if diag::enabled(Channel::Wire) {
         for j in &junctions {
             ogeom_core::diag!(
@@ -205,6 +216,7 @@ fn fused_as(
         }
     }
     junctions.extend(hugs);
+    crossed.resize_with(junctions.len(), Vec::new);
     // A vertex of an edge shared with a face set aside is that vertex in
     // the rebuild, which every strand ending within its span names.
     let mut kept_bins = bins::Bins::new(tol.confusion() * 1e2);
@@ -273,6 +285,10 @@ fn fused_as(
                             Channel::Wire,
                             "JUNCTION from vertex at {at:?} radius {radius:.3e}"
                         );
+                        crossed.push(match (apart, vertex) {
+                            (Some(_), Some(node)) => adjacent.at_vertex(of_a, node, at),
+                            _ => Vec::new(),
+                        });
                         junctions.push(Junction {
                             at,
                             reach: radius,
@@ -295,7 +311,7 @@ fn fused_as(
     // vertices with a hairline between them, kept on one face, dropped
     // on another. Merged, the corner is one vertex whose reach covers
     // every member's span, on every face alike.
-    junctions = merge_junctions(junctions);
+    (junctions, crossed) = merge_junctions_apart(junctions, crossed, apart);
     for (from_a, gathered) in [(true, &ga), (false, &gb)] {
         seams_through_junctions(
             gathered,
@@ -464,7 +480,7 @@ fn fused_as(
     let strands_of = |from_a: bool,
                       fi: usize,
                       face: &GFace|
-     -> OgeomResult<(Vec<Strand<Tag>>, f64, Vec<Junction>)> {
+     -> OgeomResult<(Vec<Strand<Tag>>, f64, Vec<Held>)> {
         let mut strands: Vec<Strand<Tag>> = Vec::new();
         // How far apart the paves one junction stands for lie. A section
         // meeting the edge all but tangentially (its fitted end sliding
@@ -482,8 +498,18 @@ fn fused_as(
                 // junction, and the cluster's representative speaks for it.
                 let off = |face, p| off_face(&ga, &gb, face, p, tol);
                 let along = along.get(&e.node).map_or(&[][..], Vec::as_slice);
-                for c in cluster_paves(&e.curve, e.crange, e.tolerance, ts, Some(&off), along, tol)?
-                {
+                let ends = apart.map_or_else(Vec::new, |_| adjacent.edge_ends(from_a, e.node));
+                let parting = apart.map(|apart| Parting { apart, ends: &ends });
+                for c in cluster_paves(
+                    &e.curve,
+                    e.crange,
+                    e.tolerance,
+                    ts,
+                    Some(&off),
+                    along,
+                    parting,
+                    tol,
+                )? {
                     if c.members > 1 {
                         let chart = e.pcurve.point_at(rescale(c.t, e.crange, e.prange), tol)?;
                         gathered.push((c.at, chart, c.span + c.honesty));
@@ -832,6 +858,12 @@ fn fused_as(
             // sides are the same edges and sew shared.
             let mut stops = vec![contact.crange.0];
             if let Some(ts) = paves.get(&contact.node) {
+                // The contact is an edge of the other solid, clustered as
+                // its owner's faces cluster it.
+                let ends = apart.map_or_else(Vec::new, |_| {
+                    adjacent.edge_ends(!contact.target_from_a, contact.node)
+                });
+                let parting = apart.map(|apart| Parting { apart, ends: &ends });
                 stops.extend(
                     cluster_paves(
                         &contact.curve,
@@ -840,6 +872,7 @@ fn fused_as(
                         ts,
                         None,
                         &[],
+                        parting,
                         tol,
                     )?
                     .iter()
@@ -1228,8 +1261,64 @@ fn fused_as(
             }
             i
         }
-        let mut welds: Vec<Junction> = Vec::new();
+        let mut welds: Vec<Held> = Vec::new();
         let mut welded = false;
+        // Each class's crossings: a section's end crosses this face's
+        // boundary where the other solid's face stands. Two crossings of
+        // faces that stand apart (see [`faces_apart`]) are two corners
+        // however near the weld holds them, and no class takes both.
+        let mut crossed: Vec<Vec<Crossing>> = ends
+            .iter()
+            .map(|&(si, _, _, q, _)| match (apart, &strands[si].tag) {
+                (Some(_), &Tag::Section { section, .. }) => {
+                    let s = &sections[section];
+                    let face = if from_a { s.face_b } else { s.face_a };
+                    vec![Crossing {
+                        face: (!from_a, face),
+                        at: q,
+                        honesty: Some(honest(s.tolerance, tol)),
+                    }]
+                }
+                // An edge's end at its vertex is that vertex, on each face
+                // of this solid holding it, and one inside the edge a point
+                // of each face holding the edge.
+                (Some(_), &Tag::Boundary { edge, range }) => {
+                    let e = &face.edges[edge];
+                    let near = |t: f64| {
+                        e.curve
+                            .point_at(t, tol)
+                            .map_or(f64::INFINITY, |p| q.distance(p))
+                    };
+                    let stop = if near(range.0) <= near(range.1) {
+                        range.0
+                    } else {
+                        range.1
+                    };
+                    [e.crange.0, e.crange.1]
+                        .iter()
+                        .position(|&end| end == stop)
+                        .and_then(|k| e.vertex_nodes[k].map(|node| (k, node)))
+                        .map_or_else(
+                            || adjacent.on_edge(from_a, e.node, q),
+                            |(k, node)| adjacent.at_vertex(from_a, node, e.vertices[k]),
+                        )
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        let parted = |crossed: &[Vec<Crossing>], ri: usize, rj: usize| {
+            apart.is_some_and(|apart| {
+                crossed[ri]
+                    .iter()
+                    .any(|c| crossed[rj].iter().any(|d| apart(c, d)))
+            })
+        };
+        let join = |class: &mut [usize], crossed: &mut [Vec<Crossing>], ri: usize, rj: usize| {
+            let (keep, gone) = (ri.min(rj), ri.max(rj));
+            class[gone] = keep;
+            let moved = core::mem::take(&mut crossed[gone]);
+            crossed[keep].extend(moved);
+        };
         // Two ends that each stand within a vertex's radius (its own and
         // its edge's) of the same vertex are that vertex: the curves a file
         // closes on one vertex can stop either side of it, each within the
@@ -1390,6 +1479,7 @@ fn fused_as(
                         .is_ok_and(|q| q.distance(a) <= tol.confusion())
                 })
         };
+        let mut weldable: Vec<(usize, usize)> = Vec::new();
         for i in 0..ends.len() {
             let wide = reach[i] > face_snap;
             for j in 0..ends.len() {
@@ -1397,12 +1487,31 @@ fn fused_as(
                     continue;
                 }
                 if wide && ends[i].2.distance(ends[j].2) <= reach[i] || one_vertex(i, j) {
-                    let (ri, rj) = (root(&mut class, i), root(&mut class, j));
-                    if ri != rj && !splits_pole(&mut class, &pole_sides, ri, rj) {
-                        class[ri.max(rj)] = ri.min(rj);
-                        welded = true;
-                    }
+                    weldable.push((i, j));
                 }
+            }
+        }
+        // Where two crossings are kept apart, the nearest ends are joined
+        // first, so that each end between them goes to the crossing it
+        // stands at and not to the other one. With no pole kept apart either,
+        // the order changes nothing else: the classes are then all ends
+        // joined by some chain of welds.
+        if crossed.iter().any(|c| !c.is_empty()) && pole_sides.is_empty() {
+            weldable.sort_by(|&(i, j), &(k, l)| {
+                ends[i]
+                    .2
+                    .distance(ends[j].2)
+                    .total_cmp(&ends[k].2.distance(ends[l].2))
+            });
+        }
+        for (i, j) in weldable {
+            let (ri, rj) = (root(&mut class, i), root(&mut class, j));
+            if ri != rj
+                && !splits_pole(&mut class, &pole_sides, ri, rj)
+                && !parted(&crossed, ri, rj)
+            {
+                join(&mut class, &mut crossed, ri, rj);
+                welded = true;
             }
         }
         // Ends at one point are joined only while every two of them stand
@@ -1426,7 +1535,9 @@ fn fused_as(
                     continue;
                 }
                 let (ri, rj) = (root(&mut class, i), root(&mut class, j));
-                if ri != rj && splits_pole(&mut class, &pole_sides, ri, rj) {
+                if ri != rj
+                    && (splits_pole(&mut class, &pole_sides, ri, rj) || parted(&crossed, ri, rj))
+                {
                     continue;
                 }
                 let (keep, gone) = (gi.min(gj), gi.max(gj));
@@ -1434,7 +1545,7 @@ fn fused_as(
                 let moved = core::mem::take(&mut alike_members[gone]);
                 alike_members[keep].extend(moved);
                 if ri != rj {
-                    class[ri.max(rj)] = ri.min(rj);
+                    join(&mut class, &mut crossed, ri, rj);
                     welded = true;
                 }
             }
@@ -1501,13 +1612,16 @@ fn fused_as(
                     && spread_of[r] > weld_floor
                     && !held[r]
                 {
-                    welds.push(Junction {
-                        at: at_end[k],
-                        reach: spread_of[r] + weld_floor,
-                        onto_vertex: false,
-                        vertex: None,
-                        found: 0.0,
-                    });
+                    welds.push((
+                        Junction {
+                            at: at_end[k],
+                            reach: spread_of[r] + weld_floor,
+                            onto_vertex: false,
+                            vertex: None,
+                            found: 0.0,
+                        },
+                        crossed[r].clone(),
+                    ));
                 }
             }
             let lengths: Vec<f64> = strands
@@ -1690,9 +1804,9 @@ fn fused_as(
             Tag::Pole { .. } => None,
         }
     };
-    /// A face's strands, its snap and the junctions its welds make,
-    /// waiting to be arranged.
-    type Prepared = Option<(Vec<Strand<Tag>>, f64, Vec<Junction>)>;
+    /// A face's strands, its snap and the junctions its welds make, each
+    /// with the crossings it holds, waiting to be arranged.
+    type Prepared = Option<(Vec<Strand<Tag>>, f64, Vec<Held>)>;
     // A face the other solid leaves alone (no section on it, no contact
     // into it, no edge of it split, no coincident partner, no pole, no
     // edge short enough to be anyone's dust) is one piece, itself, and is
@@ -1804,9 +1918,50 @@ fn fused_as(
             work.push((side == 0, fi, std::sync::Mutex::new(Some(prepared_face))));
         }
     }
+    // One junction owning the span from `from` to `to`, holding what the
+    // nearest junction the paving found at either end holds. A span whose
+    // two ends are held as corners kept apart (see [`faces_apart`]) is an
+    // edge between them however short, and no junction is made of it: the
+    // junctions at its ends own them.
+    let (paved, paved_crossed) = (&junctions, &crossed);
+    let spanning = |from: Point, to: Point| -> Option<Held> {
+        let holding = |p: Point| {
+            paved
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| j.at.distance(p) <= j.reach)
+                .min_by(|(a, x), (b, y)| {
+                    x.at.distance(p).total_cmp(&y.at.distance(p)).then(a.cmp(b))
+                })
+                .map(|(k, _)| k)
+        };
+        let held = |k: Option<usize>| {
+            k.and_then(|k| paved_crossed.get(k))
+                .map_or(&[][..], Vec::as_slice)
+        };
+        let (at_from, at_to) = (holding(from), holding(to));
+        let (f, t) = (held(at_from), held(at_to));
+        if apart.is_some_and(|apart| f.iter().any(|c| t.iter().any(|d| apart(c, d)))) {
+            return None;
+        }
+        let mut crossings = f.to_vec();
+        if at_to != at_from {
+            crossings.extend_from_slice(t);
+        }
+        Some((
+            Junction {
+                at: from.midpoint(to),
+                reach: from.distance(to) / 2.0 + weld_floor,
+                onto_vertex: false,
+                vertex: None,
+                found: 0.0,
+            },
+            crossings,
+        ))
+    };
     let found = ogeom_core::parallel::map_ordered(
         &work,
-        |_, (from_a, fi, prepared_face)| -> OgeomResult<(Vec<FacePiece>, Vec<Junction>)> {
+        |_, (from_a, fi, prepared_face)| -> OgeomResult<(Vec<FacePiece>, Vec<Held>)> {
             ogeom_core::progress::checkpoint()?;
             let (from_a, fi) = (*from_a, *fi);
             let (own, other, boundary) = if from_a {
@@ -1815,7 +1970,7 @@ fn fused_as(
                 (&gb, &ga.solid, boundaries[1].as_ref())
             };
             let face = &own.faces[fi];
-            let mut junctions: Vec<Junction> = Vec::new();
+            let mut junctions: Vec<Held> = Vec::new();
             let Some((mut strands, mut face_snap, welds)) = prepared_face
                 .lock()
                 .map_err(|_| ogeom_core::ogeom_err!(Construction, "a face's work was poisoned"))?
@@ -1845,13 +2000,7 @@ fn fused_as(
                     && let Some((from, to)) = space_ends(face, &st.tag)?
                     && from.distance(to) > weld_floor
                 {
-                    junctions.push(Junction {
-                        at: from.midpoint(to),
-                        reach: from.distance(to) / 2.0 + weld_floor,
-                        onto_vertex: false,
-                        vertex: None,
-                        found: 0.0,
-                    });
+                    junctions.extend(spanning(from, to));
                 }
             }
             // A piece some other chart already collapsed collapses here too:
@@ -1902,13 +2051,7 @@ fn fused_as(
                         Channel::Strands,
                         "DUST from_a={from_a} fi={fi}: strand {i} collapses with its partners, {from:?} -> {to:?}"
                     );
-                    junctions.push(Junction {
-                        at: from.midpoint(to),
-                        reach: from.distance(to) / 2.0 + weld_floor,
-                        onto_vertex: false,
-                        vertex: None,
-                        found: 0.0,
-                    });
+                    junctions.extend(spanning(from, to));
                 }
                 for (i, st) in strands.iter_mut().enumerate() {
                     if forced.contains(&i) {
@@ -2477,7 +2620,11 @@ fn fused_as(
     for face in found {
         let (face_pieces, face_junctions) = face?;
         pieces.extend(face_pieces);
-        junctions.extend(face_junctions);
+        crossed.resize_with(junctions.len(), Vec::new);
+        for (junction, crossings) in face_junctions {
+            junctions.push(junction);
+            crossed.push(crossings);
+        }
     }
     let coincident = mark_covered_coincidences(&ga, &gb, &mut pieces, tol);
     if diag::enabled(Channel::Arrange) {
@@ -2529,7 +2676,7 @@ fn fused_as(
     // merge, and two of those at one triple point, each within the other's
     // reach, weld the ends of one band to two vertices with a hairline
     // between them.
-    let junctions = merge_junctions(junctions);
+    let (junctions, crossed) = merge_junctions_apart(junctions, crossed, apart);
     Ok(GeneralFused {
         a: ga,
         b: gb,
@@ -2539,6 +2686,8 @@ fn fused_as(
         pieces,
         coincident,
         junctions,
+        crossed: if stated { crossed } else { Vec::new() },
+        adjacent,
     })
 }
 
@@ -2749,4 +2898,249 @@ pub(crate) fn continuation_shift(
         }
     }
     (best.1, best.2)
+}
+
+/// What [`faces_apart`] reads of the two solids' faces: which share a
+/// node, which faces of the two solids the fill found meeting, and which
+/// faces hold each vertex and each edge. Empty where the run keeps no
+/// corners apart.
+#[derive(Default)]
+pub(crate) struct Adjacent {
+    /// Each face's vertices, and its edges, by solid.
+    nodes: [Vec<ogeom_core::FastSet<EdgeKey>>; 2],
+    /// The faces of each vertex, by solid.
+    holding: [ogeom_core::FastMap<EdgeKey, Vec<usize>>; 2],
+    /// Each edge's end vertices and where they stand, by solid.
+    ends: [ogeom_core::FastMap<EdgeKey, Vec<(EdgeKey, Point)>>; 2],
+    /// The faces of each edge, by solid.
+    edge_faces: [ogeom_core::FastMap<EdgeKey, Vec<usize>>; 2],
+    /// Pairs of a face of the first solid and one of the second that a
+    /// section, a tangent or a contact runs between.
+    met: ogeom_core::FastSet<(usize, usize)>,
+}
+
+impl Adjacent {
+    pub(crate) fn new(
+        ga: &GSolid,
+        gb: &GSolid,
+        sections: &[SectionRec],
+        tangents: &[TangentRec],
+        contacts: &[ContactRec],
+    ) -> Self {
+        let of = |solid: &GSolid| -> Vec<ogeom_core::FastSet<EdgeKey>> {
+            solid
+                .faces
+                .iter()
+                .map(|face| {
+                    let mut nodes = ogeom_core::FastSet::default();
+                    for e in &face.edges {
+                        nodes.insert(e.node);
+                        nodes.extend(e.vertex_nodes.iter().flatten().copied());
+                    }
+                    nodes
+                })
+                .collect()
+        };
+        let nodes = [of(ga), of(gb)];
+        let holding = [0, 1].map(|side| {
+            let mut holding: ogeom_core::FastMap<EdgeKey, Vec<usize>> =
+                ogeom_core::FastMap::default();
+            for (fi, face) in [ga, gb][side].faces.iter().enumerate() {
+                for e in &face.edges {
+                    for v in e.vertex_nodes.iter().flatten() {
+                        let faces = holding.entry(*v).or_default();
+                        if !faces.contains(&fi) {
+                            faces.push(fi);
+                        }
+                    }
+                }
+            }
+            holding
+        });
+        let edge_faces = [ga, gb].map(|solid| {
+            let mut faces: ogeom_core::FastMap<EdgeKey, Vec<usize>> =
+                ogeom_core::FastMap::default();
+            for (fi, face) in solid.faces.iter().enumerate() {
+                for e in &face.edges {
+                    let of = faces.entry(e.node).or_default();
+                    if !of.contains(&fi) {
+                        of.push(fi);
+                    }
+                }
+            }
+            faces
+        });
+        let ends = [ga, gb].map(|solid| {
+            let mut ends: ogeom_core::FastMap<EdgeKey, Vec<(EdgeKey, Point)>> =
+                ogeom_core::FastMap::default();
+            for e in solid.faces.iter().flat_map(|face| face.edges.iter()) {
+                ends.entry(e.node).or_insert_with(|| {
+                    e.vertex_nodes
+                        .iter()
+                        .zip(e.vertices)
+                        .filter_map(|(node, at)| node.map(|node| (node, at)))
+                        .collect()
+                });
+            }
+            ends
+        });
+        let mut met: ogeom_core::FastSet<(usize, usize)> = sections
+            .iter()
+            .map(|s| (s.face_a, s.face_b))
+            .chain(tangents.iter().map(|t| (t.face_a, t.face_b)))
+            .collect();
+        // A contact is an edge of one solid lying in a face of the other:
+        // each face holding the edge meets that face.
+        for c in contacts {
+            let side = usize::from(c.target_from_a);
+            for (fi, held) in nodes[side].iter().enumerate() {
+                if held.contains(&c.node) {
+                    met.insert(if c.target_from_a {
+                        (c.target_face, fi)
+                    } else {
+                        (fi, c.target_face)
+                    });
+                }
+            }
+        }
+        Self {
+            nodes,
+            holding,
+            ends,
+            edge_faces,
+            met,
+        }
+    }
+
+    /// A point `at` of edge `node` of the solid (`a` where `from_a`), as a
+    /// corner of each face holding the edge.
+    pub(crate) fn on_edge(&self, from_a: bool, node: EdgeKey, at: Point) -> Vec<Crossing> {
+        self.edge_faces[usize::from(!from_a)]
+            .get(&node)
+            .map_or_else(Vec::new, |faces| {
+                faces
+                    .iter()
+                    .map(|&f| Crossing {
+                        face: (from_a, f),
+                        at,
+                        honesty: None,
+                    })
+                    .collect()
+            })
+    }
+
+    /// The end vertices of edge `node` of the solid (`a` where `from_a`),
+    /// each as a corner of every face holding it.
+    pub(crate) fn edge_ends(&self, from_a: bool, node: EdgeKey) -> Vec<Crossing> {
+        self.ends[usize::from(!from_a)]
+            .get(&node)
+            .into_iter()
+            .flatten()
+            .flat_map(|&(vertex, at)| self.at_vertex(from_a, vertex, at))
+            .collect()
+    }
+
+    /// Whether faces `f` and `g` of one solid (`a` where `from_a`) share an
+    /// edge or a vertex. A face with no edge or vertex to name is read as
+    /// sharing one.
+    fn share(&self, from_a: bool, f: usize, g: usize) -> bool {
+        let nodes = &self.nodes[usize::from(!from_a)];
+        let (Some(x), Some(y)) = (nodes.get(f), nodes.get(g)) else {
+            return true;
+        };
+        x.is_empty() || y.is_empty() || x.iter().any(|node| y.contains(node))
+    }
+
+    /// The vertex `node` of the solid (`a` where `from_a`), standing at
+    /// `at`, as a corner of each face holding it.
+    pub(crate) fn at_vertex(&self, from_a: bool, node: EdgeKey, at: Point) -> Vec<Crossing> {
+        self.holding[usize::from(!from_a)]
+            .get(&node)
+            .map_or_else(Vec::new, |faces| {
+                faces
+                    .iter()
+                    .map(|&f| Crossing {
+                        face: (from_a, f),
+                        at,
+                        honesty: None,
+                    })
+                    .collect()
+            })
+    }
+}
+
+/// Whether two corners, `c` on face `f` and `d` on face `g`, are two
+/// however near they stand: no point lies on both faces, within what they
+/// state, near either.
+///
+/// The faces must be ones that meet nowhere by what the operands and the
+/// fill say: two faces of one solid sharing no edge or vertex, or a face
+/// of each solid with no section, tangent or contact between them. Then
+/// each corner must stand off the other face's surface by more than the
+/// two faces state (each no less than the confusion the run reads at)
+/// and the two corners' honesty, summed, past rounding: a crossing lies
+/// within its honesty of its own face's surface, and a vertex or a point
+/// of an edge as far off it as it is measured to. Each corner is then a
+/// point of its own face that is no point of the other, so the two surfaces
+/// stand that far apart at both, and one vertex for the two would be a
+/// corner of both faces, welded across that layer. What allowed such a
+/// weld is an edge's or a vertex's tolerance, how far its curve or point
+/// may stand from the corner it describes, which states nothing of how
+/// far apart two faces stand. Each corner must be proven farther than the
+/// margin from the other face ([`crate::pieces::off_by_more`]): one that
+/// cannot be proven parts nothing.
+///
+/// Once the pieces are classified, `kept` names the faces, as
+/// `(from_a, face)`, that keep a piece, and a face that keeps none parts
+/// nothing: a layer of the result lies between two faces it keeps, and one
+/// vertex for a corner of a face it drops and a corner of another joins
+/// nothing across that layer.
+pub(crate) fn faces_apart(
+    ga: &GSolid,
+    gb: &GSolid,
+    adjacent: &Adjacent,
+    kept: Option<&ogeom_core::FastSet<(bool, usize)>>,
+    c: &Crossing,
+    d: &Crossing,
+    tol: Tolerances,
+) -> bool {
+    let ((from_f, f), (from_g, g)) = (c.face, d.face);
+    if (from_f, f) == (from_g, g) {
+        return false;
+    }
+    if kept.is_some_and(|kept| !kept.contains(&(from_f, f)) || !kept.contains(&(from_g, g))) {
+        return false;
+    }
+    let meet = if from_f == from_g {
+        adjacent.share(from_f, f, g)
+    } else if from_f {
+        adjacent.met.contains(&(f, g))
+    } else {
+        adjacent.met.contains(&(g, f))
+    };
+    if meet {
+        return false;
+    }
+    let face = |from_a: bool, i: usize| if from_a { ga } else { gb }.faces.get(i);
+    let (Some(face_f), Some(face_g)) = (face(from_f, f), face(from_g, g)) else {
+        return false;
+    };
+    // How far a corner stands off its own face may be overstated, which
+    // only widens the margin; how far it stands off the other face is read
+    // no further than proven.
+    let off = |face: &GFace, p: Point| {
+        ogeom_algo::project_on_surface(&face.surface, p, 16, tol).map(|foot| foot.distance)
+    };
+    let honesty = |corner: &Crossing, own: &GFace| match corner.honesty {
+        Some(h) => Ok(h),
+        None => off(own, corner.at),
+    };
+    let (Ok(h_c), Ok(h_d)) = (honesty(c, face_f), honesty(d, face_g)) else {
+        return false;
+    };
+    // A run reads no face tighter than its confusion.
+    let reads = |face: &GFace| face.tolerance.max(tol.confusion());
+    let margin = reads(face_f) + reads(face_g) + h_c + h_d + tol.confusion() * 1e-3;
+    let clear = |face: &GFace, p: Point| crate::pieces::off_by_more(&face.surface, p, margin, tol);
+    clear(face_g, c.at) && clear(face_f, d.at)
 }

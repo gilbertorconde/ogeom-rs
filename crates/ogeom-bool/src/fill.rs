@@ -1876,6 +1876,36 @@ pub(crate) fn fill(
     // Read here, on the caller's thread: the sections are paved on worker
     // threads, which do not share it.
     let at_stated = AT_STATED.get();
+    let stated_run = crate::pieces::stated();
+    // Where every feature is one only within what it states, the faces of
+    // each edge and of each vertex, by solid: a section stands along an
+    // edge, or crosses an edge at its vertex, only where it lies on the
+    // faces holding them within what those faces and its own state.
+    let (edge_faces, vertex_faces) = if stated_run {
+        let of = |solid: &GSolid, vertices: bool| {
+            let mut faces: ogeom_core::FastMap<EdgeKey, Vec<usize>> =
+                ogeom_core::FastMap::default();
+            for (fi, face) in solid.faces.iter().enumerate() {
+                for e in &face.edges {
+                    let nodes = if vertices {
+                        e.vertex_nodes.iter().flatten().copied().collect()
+                    } else {
+                        vec![e.node]
+                    };
+                    for node in nodes {
+                        let held = faces.entry(node).or_default();
+                        if !held.contains(&fi) {
+                            held.push(fi);
+                        }
+                    }
+                }
+            }
+            faces
+        };
+        ([of(ga, false), of(gb, false)], [of(ga, true), of(gb, true)])
+    } else {
+        Default::default()
+    };
     // The radius within which the rebuild reuses one vertex for another:
     // three times the widest stated tolerance, counting the width a hug may
     // still add to each section below. A crossing kept apart from a vertex
@@ -1913,6 +1943,11 @@ pub(crate) fn fill(
             // Crossings with boundary edges: side, edge, parameter on the
             // edge, parameter on the section, and how honestly the stop sits.
             let mut hits: Vec<(usize, EdgeKey, f64, f64, f64, bool, f64)> = Vec::new();
+            // How far along the section each crossing may stand from the
+            // true one, by its parameter on the section (see
+            // [`crossing_doubt`]): a sample at a piece's end is that far
+            // from a true point of the piece at most.
+            let mut doubts: Vec<(f64, f64)> = Vec::new();
             // Spans of the section running *along* a boundary edge. The split
             // such a span would make already exists as boundary (stacked boxes'
             // perpendicular side planes meet exactly at the boxes' own edges),
@@ -2085,6 +2120,18 @@ pub(crate) fn fill(
                             (reach + honest(section.tolerance, tol)).max(tol.confusion() * 1e2)
                         };
                         let mut at_end: Option<(f64, Point)> = None;
+                        let doubt = if stated_run {
+                            crossing_doubt(
+                                section,
+                                crossing.on_a,
+                                (drawn, crossing.on_b),
+                                crossing.gap + crossing.reach + e.tolerance.max(tol.confusion()),
+                                crossing.point,
+                                tol,
+                            )
+                        } else {
+                            f64::INFINITY
+                        };
                         // A touch reaches its vertex only along a stretch
                         // where the two curves stay within the gap. Where
                         // the edge pierces the face across inside that
@@ -2158,7 +2205,35 @@ pub(crate) fn fill(
                                 }
                                 break;
                             }
-                            if vertex.distance(crossing.point) <= weld + crossing.reach {
+                            // A crossing standing off a face the vertex
+                            // bounds, and the edge does not, by more than
+                            // that face and the one crossed state, is no
+                            // point of that face, so not the vertex.
+                            let off_vertex = || {
+                                let of_edge =
+                                    edge_faces[side].get(&e.node).map_or(&[][..], Vec::as_slice);
+                                let k = usize::from(end != e.crange.0);
+                                let beside: Vec<usize> = e.vertex_nodes[k]
+                                    .and_then(|v| vertex_faces[side].get(&v))
+                                    .into_iter()
+                                    .flatten()
+                                    .copied()
+                                    .filter(|g| !of_edge.contains(g))
+                                    .collect();
+                                off_across(
+                                    [ga, gb][side],
+                                    across,
+                                    &beside,
+                                    usize::MAX,
+                                    crossing.point,
+                                    honest(section.tolerance, tol),
+                                    Some((&section.curve, doubt)),
+                                    tol,
+                                )
+                            };
+                            if vertex.distance(crossing.point) <= weld + crossing.reach
+                                && !off_vertex()
+                            {
                                 at_end = Some((end, vertex));
                                 let snapped =
                                     ogeom_algo::project_on_curve(&section.curve, vertex, 64, tol)?;
@@ -2417,6 +2492,7 @@ pub(crate) fn fill(
                             0.0
                         };
                         hits.push((side, e.node, on_b, on_a, honesty, at_end.is_none(), spread));
+                        doubts.push((on_a, doubt));
                     }
                     for overlap in &found.overlaps {
                         // The curves overlap. What is *boundary* is the stretch
@@ -2556,6 +2632,7 @@ pub(crate) fn fill(
                                         false,
                                         0.0,
                                     ));
+                                    doubts.push((t, f64::INFINITY));
                                     if gap > tol.confusion() * 1e2 {
                                         junctions.push(Junction {
                                             at: split,
@@ -3099,13 +3176,28 @@ pub(crate) fn fill(
                     let mut all_near = true;
                     let mut votes: Vec<usize> = vec![0; own.edges.len()];
                     let mut contact_votes: Vec<usize> = vec![0; contacts.len()];
-                    let samples = (0..=4)
+                    let sample_ts: Vec<f64> = (0..=4)
                         .map(|i| {
                             let t = lo + (hi - lo) * f64::from(i) / 4.0;
-                            let tf = if section.closed { fold(t, domain) } else { t };
-                            section.curve.point_at(tf, tol)
+                            if section.closed { fold(t, domain) } else { t }
                         })
+                        .collect();
+                    let samples = sample_ts
+                        .iter()
+                        .map(|&t| section.curve.point_at(t, tol))
                         .collect::<OgeomResult<Vec<Point>>>()?;
+                    // A sample at a crossing stands within its doubt of the
+                    // true crossing; any other is a point of the section.
+                    let doubt_at = |t: f64| {
+                        doubts
+                            .iter()
+                            .filter(|&&(on, _)| {
+                                let on = if section.closed { fold(on, domain) } else { on };
+                                (on - t).abs() <= tol.parametric() * 10.0
+                            })
+                            .map(|&(_, d)| d)
+                            .fold(0.0, f64::max)
+                    };
                     // A piece shorter than the width is within it of every
                     // edge through either of its ends: a stub between two
                     // crossings near a corner, leaving one edge along the
@@ -3138,7 +3230,18 @@ pub(crate) fn fill(
                                 continue;
                             }
                             let d = hug_distance(drawn, drange, at, tol)?;
-                            if d <= width {
+                            if d <= width
+                                && !off_across(
+                                    [ga, gb][side],
+                                    [&gb.faces[section.face_b], &ga.faces[section.face_a]][side],
+                                    edge_faces[side].get(&e.node).map_or(&[][..], Vec::as_slice),
+                                    side_face,
+                                    at,
+                                    honest(section.tolerance, tol),
+                                    Some((&section.curve, doubt_at(sample_ts[i]))),
+                                    tol,
+                                )
+                            {
                                 ogeom_core::diag!(
                                     Channel::Wire,
                                     "PAVE s{si}: side {side} sample {i} hugs edge {} at {d:.2e} (width {width:.2e}) range {:?} point {at:?}",
@@ -5317,6 +5420,107 @@ fn pierced_where_leaving(
         f += period * ((t - f) / period).round();
     }
     Ok(Some(f))
+}
+
+/// Whether `at`, a point of a section on face `other` of the other solid
+/// within `honesty`, stands off the surface of a face of `solid` other than
+/// `own` among `faces` (those holding one edge or one vertex) by more than
+/// that face and `other` state, each no less than the confusion the run
+/// reads at, and `honesty`, summed, past rounding, as proven
+/// ([`crate::pieces::off_by_more`]). An
+/// edge or a vertex lies on each face holding it, and a point standing that
+/// far off one of them is none of its points, however loose its curve or
+/// its point: a section on a face a layer off the face across an edge does
+/// not run along the edge, and its crossing a layer off a face a vertex
+/// bounds is not that vertex.
+///
+/// Where `along` gives the section's curve and a doubt, `at` is only known
+/// to within that doubt along the curve (a crossing of two curves at a
+/// shallow angle, see [`crossing_doubt`]): an infinite doubt parts nothing,
+/// the true point stands within that doubt of `at` along the section, and
+/// the margin grows by what the distance to the face can change over it:
+/// the doubt times the sine of the section's lean into a plane face, where
+/// the section is straight, and the whole doubt otherwise.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the point, the faces it is read against and its doubt"
+)]
+fn off_across(
+    solid: &GSolid,
+    other: &GFace,
+    faces: &[usize],
+    own: usize,
+    at: Point,
+    honesty: f64,
+    along: Option<(&Curve, f64)>,
+    tol: Tolerances,
+) -> bool {
+    for &g in faces.iter().filter(|&&g| g != own) {
+        let Some(across) = solid.faces.get(g) else {
+            continue;
+        };
+        let lean = match along {
+            Some((_, doubt)) if !doubt.is_finite() => return false,
+            Some((Curve::Line(line), doubt)) if doubt > 0.0 => match &across.surface {
+                SurfaceGeometry::Plane(plane) => {
+                    doubt
+                        * line
+                            .axis()
+                            .direction
+                            .vector()
+                            .dot(plane.plane().normal().vector())
+                            .abs()
+                }
+                _ => doubt,
+            },
+            Some((_, doubt)) => doubt,
+            None => 0.0,
+        };
+        // A run reads no face tighter than its confusion.
+        let margin = across.tolerance.max(tol.confusion())
+            + other.tolerance.max(tol.confusion())
+            + honesty
+            + lean
+            + tol.confusion() * 1e-3;
+        if crate::pieces::off_by_more(&across.surface, at, margin, tol) {
+            return true;
+        }
+    }
+    false
+}
+
+/// How far along `section`, from `point`, its crossing with the curve
+/// `edge` at the parameters given may stand from the true one: `off`, how
+/// far the two curves may pass from each other there (the gap the crossing
+/// leaves, its reach and the edge's tolerance), with the rounding of the
+/// point's coordinates, over the sine of the angle the two cross at.
+/// Infinite where either has no tangent there or they run parallel.
+fn crossing_doubt(
+    section: &SectionRec,
+    on_section: f64,
+    (edge, on_edge): (&Curve, f64),
+    off: f64,
+    point: Point,
+    tol: Tolerances,
+) -> f64 {
+    let (Ok(a), Ok(b)) = (
+        section.curve.d1_at(on_section, tol),
+        edge.d1_at(on_edge, tol),
+    ) else {
+        return f64::INFINITY;
+    };
+    let lengths = a.magnitude() * b.magnitude();
+    let sine = if lengths > 0.0 {
+        a.cross(b).magnitude() / lengths
+    } else {
+        0.0
+    };
+    let rounding = 64.0 * f64::EPSILON * point.x.abs().max(point.y.abs()).max(point.z.abs());
+    if sine > 0.0 {
+        (off + rounding + tol.confusion() * 1e-3) / sine
+    } else {
+        f64::INFINITY
+    }
 }
 
 #[cfg(test)]

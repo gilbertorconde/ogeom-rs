@@ -1,6 +1,11 @@
 //! Rebuilding: the kept pieces made into faces, edges and shells.
 
 use super::*;
+use crate::sections::Crossing;
+
+/// The faces that keep a piece of the result, with the corners of the
+/// operands' faces each of `T` was named at.
+type KeptCorners<T> = (ogeom_core::FastSet<(bool, usize)>, T);
 
 // --- rebuilding --------------------------------------------------------------
 
@@ -55,12 +60,32 @@ pub(crate) struct Rebuild<'m> {
     /// the operands' faces' sum: what states no more than half of it is
     /// not noted.
     allowed: Option<(crate::pieces::Allowed, f64)>,
+    /// Where the run keeps corners of faces apart (see
+    /// [`crate::general_fuse::faces_apart`]): the faces that keep a piece,
+    /// and the corners each entry of `vertices` was described at, by
+    /// entry. An end is not named a vertex or a junction whose corners are
+    /// two with its own.
+    parting: Option<KeptCorners<Vec<Vec<Crossing>>>>,
 }
 
 impl Rebuild<'_> {
     fn vertex(&mut self, p: Point, stated: f64, tol: Tolerances) -> Shape {
+        self.vertex_at(None, p, stated, &[], tol)
+    }
+
+    /// [`Rebuild::vertex`] for an end at the corners `corners` of the
+    /// operands' faces (of `fused`): it names no vertex or junction
+    /// described at corners kept apart from these.
+    fn vertex_at(
+        &mut self,
+        fused: Option<&GeneralFused>,
+        p: Point,
+        stated: f64,
+        corners: &[Crossing],
+        tol: Tolerances,
+    ) -> Shape {
         let stated = stated.max(tol.confusion());
-        let shape = self.vertex_stated(p, stated, tol);
+        let shape = self.vertex_stated(fused, p, stated, corners, tol);
         if let Some((allowed, summed)) = &mut self.allowed
             && 2.0 * stated > *summed
         {
@@ -113,8 +138,34 @@ impl Rebuild<'_> {
         }
     }
 
-    /// [`Rebuild::vertex`], `stated` at least the confusion.
-    fn vertex_stated(&mut self, p: Point, stated: f64, tol: Tolerances) -> Shape {
+    /// [`Rebuild::vertex_at`], `stated` at least the confusion.
+    fn vertex_stated(
+        &mut self,
+        fused: Option<&GeneralFused>,
+        p: Point,
+        stated: f64,
+        corners: &[Crossing],
+        tol: Tolerances,
+    ) -> Shape {
+        // Whether corners held by one description and by another are two.
+        let parted = |held: &[Crossing], parting: &Option<KeptCorners<Vec<Vec<Crossing>>>>| match (
+            fused, parting,
+        ) {
+            (Some(fused), Some((kept, _))) if !corners.is_empty() => held.iter().any(|d| {
+                corners.iter().any(|c| {
+                    crate::general_fuse::faces_apart(
+                        &fused.a,
+                        &fused.b,
+                        &fused.adjacent,
+                        Some(kept),
+                        c,
+                        d,
+                        tol,
+                    )
+                })
+            }),
+            _ => false,
+        };
         // A junction several paves described is one vertex owning the span
         // they disagree by, and every strand end inside it names that
         // vertex, whichever pave its own trim stopped at.
@@ -130,6 +181,12 @@ impl Rebuild<'_> {
                     Some(slack) => j.reach + slack,
                     None => j.reach.max(stated),
                 }
+                && !fused.is_some_and(|fused| {
+                    fused
+                        .crossed
+                        .get(*slot)
+                        .is_some_and(|held| parted(held, &self.parting))
+                })
         };
         // Of the junctions holding the point, one it stands inside without
         // the slack, then the one whose centre is nearest, whatever order
@@ -162,7 +219,10 @@ impl Rebuild<'_> {
                 None => {
                     let shape = make_vertex(self.model, junction.at).shape;
                     self.junctions[slot].1 = Some(shape.clone());
-                    self.remember(junction.at, &shape, junction.reach);
+                    let held = fused
+                        .and_then(|fused| fused.crossed.get(slot))
+                        .map_or(&[][..], Vec::as_slice);
+                    self.remember_at(junction.at, &shape, junction.reach, held);
                     shape
                 }
             };
@@ -179,10 +239,16 @@ impl Rebuild<'_> {
             {
                 // A confusion of slack past the measured gap: an edge built
                 // against this vertex measures the same gap through its own
-                // rounding, and a tolerance equal to it fails by an ulp.
-                data.tolerance = data
-                    .tolerance
-                    .widen_to(junction.reach.max(gap) + tol.confusion());
+                // rounding, and a tolerance equal to it fails by an ulp. A
+                // junction reaching no further than the confusion, an end
+                // within it, is a vertex of the confusion, as any vertex an
+                // end arrives within the confusion of.
+                let owned = junction.reach.max(gap);
+                data.tolerance = data.tolerance.widen_to(if owned > tol.confusion() {
+                    owned + tol.confusion()
+                } else {
+                    tol.confusion()
+                });
                 set = Some(data.tolerance.get());
             }
             // The junction's reach is how far it looks for ends, with a
@@ -232,12 +298,20 @@ impl Rebuild<'_> {
                     Some(floor) => gap <= floor.max(own + floor),
                     None => gap <= stated.max(*said) || at.distance(p) <= stated.max(own),
                 };
+                let one = one
+                    && !self
+                        .parting
+                        .as_ref()
+                        .is_some_and(|(_, held)| parted(&held[index], &self.parting));
                 one.then_some((gap, index))
             })
             .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal))
-            .map(|(gap, index)| (gap, self.vertices[index].1.clone()));
+            .map(|(gap, index)| (gap, index, self.vertices[index].1.clone()));
         self.near = near;
-        if let Some((gap, shape)) = found {
+        if let Some((gap, index, shape)) = found {
+            if let Some((_, held)) = &mut self.parting {
+                extend_corners(&mut held[index], corners);
+            }
             // Two descriptions of one junction may disagree by a general
             // crossing's residual. The vertex's tolerance is where that
             // disagreement is recorded, so the sub-edges built against
@@ -265,18 +339,21 @@ impl Rebuild<'_> {
             }
             self.note_tolerance(&shape);
             if gap > tol.confusion() {
-                self.remember(p, &shape, stated);
+                self.remember_at(p, &shape, stated, corners);
             }
             return shape;
         }
         let shape = make_vertex(self.model, p).shape;
-        self.remember(p, &shape, stated);
+        self.remember_at(p, &shape, stated, corners);
         shape
     }
 
     /// Take in `shape` as described at `p`, the description stating
-    /// `stated`.
-    fn remember(&mut self, p: Point, shape: &Shape, stated: f64) {
+    /// `stated`, at `corners` of the operands' faces.
+    fn remember_at(&mut self, p: Point, shape: &Shape, stated: f64, corners: &[Crossing]) {
+        if let Some((_, held)) = &mut self.parting {
+            held.push(corners.to_vec());
+        }
         self.vertex_bins.insert(p, self.vertices.len());
         self.vertices.push((p, shape.clone(), stated));
         self.widest_stated = self.widest_stated.max(stated);
@@ -747,8 +824,26 @@ pub(crate) fn build_sub_edge(
             }
             let from = e.curve.point_at(range.0, tol)?;
             let to = e.curve.point_at(range.1, tol)?;
-            let v0 = rebuild.vertex(from, stated[0], tol);
-            let v1 = rebuild.vertex(to, stated[1], tol);
+            // An end at the edge's own vertex is that vertex, on each face
+            // holding it, and one inside the edge a point of each face
+            // holding the edge.
+            let corners_at = |rebuild: &Rebuild, t: f64, at: Point| match &rebuild.parting {
+                Some(_) => [e.crange.0, e.crange.1]
+                    .iter()
+                    .position(|&end| (end - t).abs() <= tol.parametric())
+                    .and_then(|k| e.vertex_nodes[k].map(|node| (k, node)))
+                    .map_or_else(
+                        || fused.adjacent.on_edge(from_a, e.node, at),
+                        |(k, node)| fused.adjacent.at_vertex(from_a, node, e.vertices[k]),
+                    ),
+                None => Vec::new(),
+            };
+            let (c0, c1) = (
+                corners_at(rebuild, range.0, from),
+                corners_at(rebuild, range.1, to),
+            );
+            let v0 = rebuild.vertex_at(Some(fused), from, stated[0], &c0, tol);
+            let v1 = rebuild.vertex_at(Some(fused), to, stated[1], &c1, tol);
             let model = &mut *rebuild.model;
             let built = make_edge_between(model, (*e.curve).clone(), *range, &v0, &v1, tol)?.shape;
             rebuild.allow_edge(&built, &[(&v0, stated[0]), (&v1, stated[1])], stated);
@@ -905,8 +1000,27 @@ pub(crate) fn build_sub_edge(
             let (f0, f1) = folded_range(*range, domain, s.closed);
             let from = s.curve.point_at(at_param(f0, domain, s.closed), tol)?;
             let to = s.curve.point_at(at_param(f1, domain, s.closed), tol)?;
-            let v0 = rebuild.vertex(from, stated[0], tol);
-            let v1 = rebuild.vertex(to, stated[1], tol);
+            // A section's end lies on both faces it runs between.
+            let corners_at = |rebuild: &Rebuild, at: Point| {
+                let honesty = Some(crate::sections::honest(s.tolerance, tol));
+                rebuild.parting.as_ref().map_or_else(Vec::new, |_| {
+                    vec![
+                        Crossing {
+                            face: (true, s.face_a),
+                            at,
+                            honesty,
+                        },
+                        Crossing {
+                            face: (false, s.face_b),
+                            at,
+                            honesty,
+                        },
+                    ]
+                })
+            };
+            let (c0, c1) = (corners_at(rebuild, from), corners_at(rebuild, to));
+            let v0 = rebuild.vertex_at(Some(fused), from, stated[0], &c0, tol);
+            let v1 = rebuild.vertex_at(Some(fused), to, stated[1], &c1, tol);
             let model = &mut *rebuild.model;
             let built = make_edge_between(model, s.curve.clone(), (f0, f1), &v0, &v1, tol)?.shape;
             rebuild.allow_edge(&built, &[(&v0, stated[0]), (&v1, stated[1])], stated);
@@ -1385,8 +1499,32 @@ fn assemble_welded(
         weld: floor,
         holes,
         kept: built_from,
+        corners,
     } = rebuilt_pieces(model, fused, kept, &mut history, welding, tol)?;
-    let sewn = sew_around_within(model, &faces, &settled, SEW_ACROSS.get(), tol)?;
+    // Two vertices a hair apart, each within the other's reach, that the
+    // rebuild named at corners kept apart (see
+    // [`crate::general_fuse::faces_apart`]) are two the sew must not join.
+    let apart = |x: ogeom_topo::TShapeId, y: ogeom_topo::TShapeId| match (&corners, x != y) {
+        (Some((kept, at)), true) => match (at.get(&x), at.get(&y)) {
+            (Some(cx), Some(cy)) => cx.iter().any(|c| {
+                cy.iter().any(|d| {
+                    crate::general_fuse::faces_apart(
+                        &fused.a,
+                        &fused.b,
+                        &fused.adjacent,
+                        Some(kept),
+                        c,
+                        d,
+                        tol,
+                    )
+                })
+            }),
+            _ => false,
+        },
+        _ => false,
+    };
+    let sewn =
+        ogeom_algo::sew_around_kept_apart(model, &faces, &settled, SEW_ACROSS.get(), &apart, tol)?;
     // Sewing rebuilds the pieces onto shared edges: the result's faces are
     // its faces, reached from the inputs through both steps.
     history = history.followed_by(&sewn.history);
@@ -1814,19 +1952,35 @@ pub(crate) fn rebuilt_pieces(
                 crate::pieces::summed(tol),
             )
         }),
+        parting: (weld.is_none() && crate::pieces::stated()).then(|| {
+            (
+                kept.iter()
+                    .map(|&(index, _)| {
+                        let piece = &fused.pieces[index];
+                        (piece.from_a, piece.face)
+                    })
+                    .collect(),
+                Vec::new(),
+            )
+        }),
     };
-    for (at, vertex) in fused
+    for (from_a, (at, vertex)) in fused
         .a
         .shared_vertices
         .iter()
-        .chain(&fused.b.shared_vertices)
+        .map(|v| (true, v))
+        .chain(fused.b.shared_vertices.iter().map(|v| (false, v)))
     {
         let own = rebuild
             .model
             .node(vertex)
             .and_then(|n| n.data().as_vertex())
             .map_or(0.0, |d| d.tolerance.get());
-        rebuild.remember(*at, vertex, own);
+        // A vertex kept as it stands is a corner of each face holding it.
+        let corners = rebuild.parting.as_ref().map_or_else(Vec::new, |_| {
+            fused.adjacent.at_vertex(from_a, EdgeKey::of(vertex), *at)
+        });
+        rebuild.remember_at(*at, vertex, own, &corners);
         rebuild.kept.insert(vertex.node(), *at);
         rebuild.allow_kept(vertex);
     }
@@ -1994,6 +2148,16 @@ pub(crate) fn rebuilt_pieces(
         },
         holes,
         kept: kept.to_vec(),
+        corners: rebuild.parting.take().map(|(kept, held)| {
+            let mut at: ogeom_core::FastMap<ogeom_topo::TShapeId, Vec<Crossing>> =
+                ogeom_core::FastMap::default();
+            for ((_, shape, _), held) in rebuild.vertices.iter().zip(held) {
+                if !held.is_empty() {
+                    extend_corners(at.entry(shape.node()).or_default(), &held);
+                }
+            }
+            (kept, at)
+        }),
     })
 }
 
@@ -2219,6 +2383,9 @@ pub(crate) struct Rebuilt {
     /// The kept pieces each face is built from, in order: those given, less
     /// any whose boundary closed on one point.
     kept: Vec<(usize, bool)>,
+    /// Where the run keeps corners apart, the faces that keep a piece and
+    /// the corners of the operands' faces each vertex built was named at.
+    corners: Option<KeptCorners<ogeom_core::FastMap<ogeom_topo::TShapeId, Vec<Crossing>>>>,
 }
 
 /// The holes left out of each face's arrangement, given to the kept piece
@@ -2566,4 +2733,22 @@ pub(crate) fn nest_shells(
         }
     }
     Ok(out)
+}
+
+/// Add to `held` each of `corners` it does not already hold, one corner
+/// being a face and a point, compared by bits: a vertex taking in the same
+/// end again holds nothing more, and what it is compared against stays as
+/// long as the corners it stands for.
+fn extend_corners(held: &mut Vec<Crossing>, corners: &[Crossing]) {
+    let same = |c: &Crossing, d: &Crossing| {
+        c.face == d.face
+            && c.at.x.to_bits() == d.at.x.to_bits()
+            && c.at.y.to_bits() == d.at.y.to_bits()
+            && c.at.z.to_bits() == d.at.z.to_bits()
+    };
+    for c in corners {
+        if !held.iter().any(|d| same(c, d)) {
+            held.push(*c);
+        }
+    }
 }
