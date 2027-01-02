@@ -157,7 +157,7 @@ pub(crate) fn face_inside_balls(
         let slack = face_slack(model, &face, tol)?;
         let mut ends_here = false;
         for &p in &rolling.ends {
-            if bounds.distance_to(p) <= slack && measure.nearest(p, tol)?.0 <= slack {
+            if bounds.distance_to(p) <= slack && measure.nearest(model, p, tol)?.0 <= slack {
                 ends_here = true;
                 break;
             }
@@ -202,7 +202,7 @@ pub(crate) fn face_inside_balls(
                     return Ok((far, None));
                 }
             }
-            let (d, q) = measure.nearest(c, tol)?;
+            let (d, q) = measure.nearest(model, c, tol)?;
             measured.set(Some((c, d)));
             Ok((d - radius, Some(q)))
         };
@@ -402,6 +402,7 @@ impl TurningLunes<'_> {
     /// as above, and whatever seating a section reports.
     pub(crate) fn face_inside(
         &self,
+        model: &Model,
         measure: &PointDistance,
         tol: Tolerances,
     ) -> OgeomResult<Option<Point>> {
@@ -445,7 +446,7 @@ impl TurningLunes<'_> {
                 return Err(cannot());
             }
             if read == HUG_CHECK_AT {
-                match self.cells_to_clear(&mut section, measure, tol)? {
+                match self.cells_to_clear(model, &mut section, measure, tol)? {
                     Hug::Holds(q) => return Ok(Some(q)),
                     Hug::Needs(need) if need > HUG_STOP => {
                         ogeom_core::diag!(
@@ -485,7 +486,7 @@ impl TurningLunes<'_> {
             } else {
                 f64::INFINITY
             };
-            let (d, q) = measure.nearest(middle, tol)?;
+            let (d, q) = measure.nearest(model, middle, tol)?;
             if d > across + along {
                 continue;
             }
@@ -528,6 +529,7 @@ impl TurningLunes<'_> {
     /// over `2 g²` of them, `g` at least the confusion.
     fn cells_to_clear(
         &self,
+        model: &Model,
         section: &mut impl FnMut(f64) -> OgeomResult<Option<Section>>,
         measure: &PointDistance,
         tol: Tolerances,
@@ -551,7 +553,7 @@ impl TurningLunes<'_> {
                 let Some(direction) = sm.direction(alpha) else {
                     return Ok(Hug::Unread);
                 };
-                let (g, q) = measure.nearest(sm.centre + direction * radius, tol)?;
+                let (g, q) = measure.nearest(model, sm.centre + direction * radius, tol)?;
                 if q.distance(sm.centre) < radius - conf
                     && let Some(q) = self.held(section, q, (pair[0], pair[1]), tol)?
                 {
@@ -699,7 +701,7 @@ mod tests {
             .find(|f| {
                 PointDistance::of(model, f, T)
                     .unwrap()
-                    .nearest(Point::new(radius, 0.0, 2.0), T)
+                    .nearest(model, Point::new(radius, 0.0, 2.0), T)
                     .unwrap()
                     .0
                     < 1e-9
@@ -727,7 +729,7 @@ mod tests {
             stations: &stations,
             section: &section,
         };
-        lunes.face_inside(&measure, T)
+        lunes.face_inside(&model, &measure, T)
     }
 
     /// A cylinder 1e-4 outside the arcs comes into no lune, and telling so
@@ -752,7 +754,7 @@ mod tests {
                     let angle = core::f64::consts::FRAC_PI_2 * f64::from(i) / 256.0;
                     let z = 4.0 * f64::from(j) / 256.0;
                     let at = Point::new(angle.cos(), angle.sin(), z);
-                    std::hint::black_box(measure.nearest(at, T).unwrap());
+                    std::hint::black_box(measure.nearest(&model, at, T).unwrap());
                 }
             }
         });
@@ -796,7 +798,7 @@ mod tests {
                 .find(|f| {
                     PointDistance::of(model, f, T)
                         .unwrap()
-                        .nearest(p, T)
+                        .nearest(model, p, T)
                         .unwrap()
                         .0
                         < 1e-9
@@ -838,7 +840,7 @@ mod tests {
             .partition(|f| {
                 PointDistance::of(model, f, T)
                     .unwrap()
-                    .nearest(Point::new(3.0, 0.0, 2.0), T)
+                    .nearest(model, Point::new(3.0, 0.0, 2.0), T)
                     .unwrap()
                     .0
                     < 1e-9
@@ -864,7 +866,7 @@ mod tests {
             let named = stations
                 .iter()
                 .find_map(|&t| {
-                    let (d, q) = measure.nearest(centre(t).unwrap(), T).unwrap();
+                    let (d, q) = measure.nearest(&model, centre(t).unwrap(), T).unwrap();
                     (d - 1.0 < -T.confusion()).then_some(q)
                 })
                 .unwrap();
@@ -907,7 +909,7 @@ mod tests {
         let measure = PointDistance::of(&model, &side, T).unwrap();
         let (_, every) = super::cpu_time::cpu_time(|| {
             for &t in &stations {
-                std::hint::black_box(measure.nearest(centre(t).unwrap(), T).unwrap());
+                std::hint::black_box(measure.nearest(&model, centre(t).unwrap(), T).unwrap());
             }
         });
         assert!(

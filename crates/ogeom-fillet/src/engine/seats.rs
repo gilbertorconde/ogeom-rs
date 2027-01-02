@@ -244,7 +244,7 @@ pub(crate) fn edge_run(
             for (surface, face) in &beyond {
                 let at = ogeom_geom::project::project_on_surface(surface, c, 16, tol)?;
                 if at.distance < radius - tol.confusion()
-                    && face.nearest(at.point, tol)?.0 <= tol.confusion()
+                    && face.nearest(model, at.point, tol)?.0 <= tol.confusion()
                 {
                     return Ok(Err(NotSeated::OntoTheFaceBeyond));
                 }

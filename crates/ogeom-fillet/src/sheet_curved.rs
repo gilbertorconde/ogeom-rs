@@ -2791,7 +2791,7 @@ fn face_inside_swept(
             if lunes.plane_clear(model, face, tol)? {
                 return Ok(None);
             }
-            lunes.face_inside(measure, hint, tol)
+            lunes.face_inside(model, measure, hint, tol)
         };
     let rolling = crate::between::Rolling {
         radius,
@@ -2987,6 +2987,7 @@ impl SweptLunes<'_> {
     /// cells read reach [`LUNE_CELLS`] with neither found.
     fn face_inside(
         &self,
+        model: &Model,
         measure: &ogeom_algo::PointDistance,
         hint: Option<Point>,
         tol: Tolerances,
@@ -3039,7 +3040,7 @@ impl SweptLunes<'_> {
                 1.0
             };
             let along = speed * (t1 - t0) * 0.5;
-            let (d, q) = measure.nearest(self.layout.lift(middle, tm), tol)?;
+            let (d, q) = measure.nearest(model, self.layout.lift(middle, tm), tol)?;
             if d > across + along {
                 continue;
             }

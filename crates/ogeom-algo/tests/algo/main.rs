@@ -21,6 +21,7 @@ mod placed_sewing;
 mod points_on_trims;
 mod scaled_trims;
 mod seamless_bands;
+mod small_faces;
 mod tapered_prism_history;
 mod thickness;
 mod tight;

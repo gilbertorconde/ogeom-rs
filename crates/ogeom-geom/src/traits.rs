@@ -540,8 +540,9 @@ pub trait Surface {
         // large, and so does a swept surface's along its sweep: slow ones
         // mean a small surface, and the collapse is read as a length. A
         // patch's tangents follow its knots and control net as much as its
-        // size, and its cross product, as a trimmed or offset surface's, is
-        // held to the confusion distance as it stands.
+        // size, and its cross product, as an offset surface's, is held to
+        // the confusion distance as it stands. A trimmed surface reads a
+        // collapse as its basis does, in its own `normal_at`.
         let collapsed = match self.kind() {
             SurfaceKind::Bezier
             | SurfaceKind::BSpline

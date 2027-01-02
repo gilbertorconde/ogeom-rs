@@ -1762,7 +1762,7 @@ fn without_held_faces(
                 Containment::On => {}
                 // A fitted edge of the face stands off the wedge's face it
                 // lies along by its fit, a few microns: on that face still.
-                Containment::Out if near.nearest(probe, tol)?.0 <= slack => {}
+                Containment::Out if near.nearest(model, probe, tol)?.0 <= slack => {}
                 Containment::Out => {
                     whole = false;
                     break;
@@ -1793,11 +1793,11 @@ fn without_held_faces(
         for k in 1..4 {
             let t = (range.1 - range.0).mul_add(f64::from(k) / 4.0, range.0);
             let at = curve.point_at(t, tol)?;
-            if was.nearest(at, tol)?.0 <= slack {
+            if was.nearest(model, at, tol)?.0 <= slack {
                 continue;
             }
             if ogeom_algo::classify_in_solid_exact(model, wedge, at, tol)? == Containment::Out
-                && near.nearest(at, tol)?.0 > slack
+                && near.nearest(model, at, tol)?.0 > slack
             {
                 return Ok(None);
             }

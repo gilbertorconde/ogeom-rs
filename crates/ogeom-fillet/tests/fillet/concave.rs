@@ -1559,7 +1559,7 @@ fn a_round_rolls_on_the_upper_far_edge_of_a_staircase() {
         let boundary = ogeom_algo::PointDistance::of(&model, &rounded.shape, T).unwrap();
         for k in 0..=40 {
             let c = Point::new(cx, 20.0 * f64::from(k) / 40.0, cz);
-            let (d, _) = boundary.nearest(c, T).unwrap();
+            let (d, _) = boundary.nearest(&model, c, T).unwrap();
             assert!(
                 d >= radius - worst - 1e-12,
                 "r {radius}: a ball at {c:?} is {d} from the solid"
@@ -1656,7 +1656,7 @@ fn a_round_rests_on_the_lower_far_edge_of_a_staircase() {
     let boundary = ogeom_algo::PointDistance::of(&model, &rounded.shape, T).unwrap();
     for k in 0..=40 {
         let c = Point::new(cx, 20.0 * f64::from(k) / 40.0, cz);
-        let (d, _) = boundary.nearest(c, T).unwrap();
+        let (d, _) = boundary.nearest(&model, c, T).unwrap();
         assert!(d >= radius - 1e-9, "a ball at {c:?} is {d} from the solid");
     }
     // With the floor just under the lower step, the ball comes down on the
@@ -1927,7 +1927,7 @@ fn a_stepped_round_ends_on_faces_slanted_to_it() {
     for i in 0..=40 {
         let y = k * cx + 20.0 * f64::from(i) / 40.0;
         let c = Point::new(cx, y, cz);
-        let (d, _) = boundary.nearest(c, T).unwrap();
+        let (d, _) = boundary.nearest(&model, c, T).unwrap();
         assert!(d >= radius - 1e-9, "a ball at {c:?} is {d} from the solid");
     }
 }
@@ -2132,7 +2132,7 @@ fn slanted_staircase(cut_all: bool) {
     let boundary = ogeom_algo::PointDistance::of(&model, &rounded.shape, T).unwrap();
     for k in 1..40 {
         let y = 20.0 * f64::from(k) / 40.0;
-        let (gap, _) = boundary.nearest(centre(y), T).unwrap();
+        let (gap, _) = boundary.nearest(&model, centre(y), T).unwrap();
         assert!(
             gap >= radius - worst.max(1e-9),
             "a ball at {y} is {gap} from the solid"
@@ -2140,11 +2140,13 @@ fn slanted_staircase(cut_all: bool) {
         // Its contact on the lower far edge lies on the result.
         let w = centre(y) - p0;
         let contact = p0 + d * w.dot(d);
-        let (on, _) = boundary.nearest(contact, T).unwrap();
+        let (on, _) = boundary.nearest(&model, contact, T).unwrap();
         assert!(on <= worst.max(1e-7), "the contact at {y} stands {on} off");
     }
     // The upper step's top went into the fill.
-    let (above, _) = boundary.nearest(Point::new(8.2, 10.0, 7.0), T).unwrap();
+    let (above, _) = boundary
+        .nearest(&model, Point::new(8.2, 10.0, 7.0), T)
+        .unwrap();
     assert!(
         above > 0.1,
         "the upper step's top still bounds the result ({above})"
@@ -2246,13 +2248,13 @@ fn a_round_comes_down_on_the_floor_past_steps_slanted_to_its_seam() {
     let boundary = ogeom_algo::PointDistance::of(&model, &rounded.shape, T).unwrap();
     for k in 1..40 {
         let y = 20.0 * f64::from(k) / 40.0;
-        let (gap, _) = boundary.nearest(centre(y), T).unwrap();
+        let (gap, _) = boundary.nearest(&model, centre(y), T).unwrap();
         assert!(
             gap >= radius - worst.max(1e-9),
             "a ball at {y} is {gap} from the solid"
         );
         for contact in [Point::new(8.0, y, radius), Point::new(8.0 + radius, y, 0.0)] {
-            let (on, _) = boundary.nearest(contact, T).unwrap();
+            let (on, _) = boundary.nearest(&model, contact, T).unwrap();
             assert!(
                 on <= worst.max(1e-7),
                 "the contact {contact:?} stands {on} off"
@@ -2261,7 +2263,7 @@ fn a_round_comes_down_on_the_floor_past_steps_slanted_to_its_seam() {
     }
     // Both steps' tops went into the fill.
     for p in [Point::new(8.2, 10.0, 1.5), Point::new(9.5, 10.0, 1.0)] {
-        let (above, _) = boundary.nearest(p, T).unwrap();
+        let (above, _) = boundary.nearest(&model, p, T).unwrap();
         assert!(
             above > 0.1,
             "a step's top at {p:?} still bounds the result ({above})"

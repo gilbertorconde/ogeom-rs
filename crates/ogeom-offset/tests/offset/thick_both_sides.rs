@@ -327,7 +327,7 @@ fn the_arc_join_rounds_the_outer_corners_only() {
         // The rounded outer wall stands its depth off the cube everywhere.
         let mesh = ogeom_mesh::triangulate_face(&model, &face, fine(), T).unwrap();
         for p in &mesh.positions {
-            let (d, _) = probe.nearest(*p, T).unwrap();
+            let (d, _) = probe.nearest(&model, *p, T).unwrap();
             assert!((d - 1.0).abs() < 1e-6, "{p:?} stands {d} off the cube");
         }
     }

@@ -190,7 +190,8 @@ pub(crate) fn old_round_among(
             }
             turn = turn.max((ua.dot(ub) / (la * lb)).clamp(-1.0, 1.0).acos());
             for (foot, face) in [on_a, on_b].iter().zip(&held) {
-                if face.nearest(*foot, tol)?.0 > slack + guess * RIDE.tan() + tol.confusion() {
+                if face.nearest(model, *foot, tol)?.0 > slack + guess * RIDE.tan() + tol.confusion()
+                {
                     return Ok(None);
                 }
             }

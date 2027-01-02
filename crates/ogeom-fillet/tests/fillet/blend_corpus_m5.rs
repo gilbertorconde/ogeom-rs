@@ -279,7 +279,7 @@ fn a_stadium_boss_s_foot_rolls_on_the_plate_s_edges() {
                 Point::new(1.6 * cos, end * (5.0 + 1.6 * sin), 0.0)
             };
             for p in arc(centre, wall, base, 1.0, 16) {
-                let d = near.nearest(p, T).unwrap().0;
+                let d = near.nearest(&model, p, T).unwrap().0;
                 assert!(
                     d < 1e-5,
                     "theta {theta} end {end}: {p:?} is {d} off the result"

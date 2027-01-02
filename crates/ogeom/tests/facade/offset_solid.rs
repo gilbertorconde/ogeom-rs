@@ -424,7 +424,7 @@ fn a_spline_sided_prism_offsets_out_and_back() {
         let along = arch.d1_at(t, T).unwrap();
         let out = Vector::new(-along.y, along.x, 0.0) * (1.0 / along.magnitude());
         let on = Point::new(p.x, p.y, 1.5) + out * 0.5;
-        let (gap, _) = boundary.nearest(on, T).unwrap();
+        let (gap, _) = boundary.nearest(&model, on, T).unwrap();
         assert!(
             gap <= breadth.max(1e-7),
             "the parallel at {t} stands {gap} off"
@@ -550,7 +550,7 @@ fn a_bulged_quarter_ring_offsets_out_and_back() {
         let lead = (0.3 / r).asin();
         for angle in [-lead, PI / 4.0, PI / 2.0 + lead] {
             let on = Point::new(r * angle.cos(), r * angle.sin(), z);
-            let (gap, _) = boundary.nearest(on, T).unwrap();
+            let (gap, _) = boundary.nearest(&model, on, T).unwrap();
             assert!(
                 gap <= breadth.max(1e-7),
                 "the parallel at {t}, angle {angle}, stands {gap} off"

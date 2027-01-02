@@ -169,7 +169,7 @@ pub(super) fn assemble_widened(
             (r.leave.at, r.leave.point),
             |lo, hi| {
                 let p = c.point_at(0.5 * (lo + hi), tol)?;
-                Ok(off_left.nearest(p, tol)?.0 > tol.confusion())
+                Ok(off_left.nearest(model, p, tol)?.0 > tol.confusion())
             },
             Fate::Drop,
             tol,
