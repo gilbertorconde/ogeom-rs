@@ -84,7 +84,7 @@ use ogeom_math::{Aabb, Point};
 use ogeom_mesh::{Bvh, Deflection, Editable, Fairing, Fill, Line, triangulate};
 use ogeom_topo::{Model, Shape, Triangulation};
 
-use crate::classify::{SolidBoundary, exact_ring_chord};
+use crate::classify::SolidBoundary;
 
 /// Which way a region differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -179,7 +179,11 @@ pub fn volume_difference(
         ogeom_bail!(NotDone, "the solid's mesh misses its chord of {chord}");
     }
     let solid = Bvh::build(&solid_mesh)?;
-    let boundary = SolidBoundary::of(model, shape, exact_ring_chord(tol), tol)?;
+    let boundary = SolidBoundary::at_its_size(
+        model,
+        |chord| SolidBoundary::of(model, shape, chord, tol),
+        tol,
+    )?;
     let reader = Reader {
         grid: Grid::over(&scan.bounds().union(&solid.bounds()), cell)?,
         scan: &scan,

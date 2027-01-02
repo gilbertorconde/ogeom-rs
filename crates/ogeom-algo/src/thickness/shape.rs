@@ -7,7 +7,7 @@ use ogeom_math::{Point, Vector};
 use ogeom_topo::{Model, Shape};
 
 use super::{Method, Thickness, inward, meets, spread, through};
-use crate::classify::{Containment, SolidBoundary, exact_ring_chord};
+use crate::classify::{Containment, SolidBoundary};
 use crate::distance::{Passed, Target};
 
 /// The wall thickness at each point of `shape`, a solid or a shell,
@@ -44,7 +44,11 @@ pub fn thickness_of_shape(
 ) -> OgeomResult<Vec<Option<f64>>> {
     let sin = options.checked(points.len(), normals.len())?;
     let tol = options.tol;
-    let boundary = SolidBoundary::of_closed(model, shape, exact_ring_chord(tol), tol)?;
+    let boundary = SolidBoundary::at_its_size(
+        model,
+        |chord| SolidBoundary::of_closed(model, shape, chord, tol),
+        tol,
+    )?;
     let walls = Walls {
         model,
         shape,

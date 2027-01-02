@@ -6,6 +6,8 @@
 //! closed form, to rounding, at every size: the measures are integrated on
 //! the exact surfaces, and nothing on the way reads a length, area or
 //! volume fixed in millimetres where the part's own size should set it.
+//! Points against a ball and a cylinder classify where the closed form
+//! places them, and the ball is as thick as its diameter.
 #![allow(clippy::unwrap_used, reason = "test code")]
 
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -317,4 +319,142 @@ fn a_flat_bipyramid_a_millimetre_across_is_refused_whichever_point_comes_first()
         .map(|ring| ring.iter().map(|i| (i + 5) % 6).collect())
         .collect();
     assert!(ogeom_algo::make_polyhedron(&mut model, &points, &rings, T).is_err());
+}
+
+/// Points at known places against a ball of radius `1.5 s` and a cylinder
+/// of radius `s` and height `2 s`, placed at every scale: the centre, half
+/// way out and a hundredth of the radius in, a hundredth of the radius out
+/// and half as far again as the radius, on the wall, and the same across
+/// the cylinder's top. Each is read as the closed form places it. A
+/// crossing within the chord the trims are drawn at is not counted, and a
+/// chord fixed at ten thousand confusion distances, a micrometre, is wider
+/// than the smallest ball and cylinder: every ray is turned away there.
+#[test]
+fn points_against_a_tiny_ball_and_cylinder_classify_as_their_closed_forms() {
+    use ogeom_algo::{Containment, classify_in_solid_exact};
+    // A unit direction clear of the axes and of the seam.
+    let (a, b, c) = (0.6, 0.48, 0.64);
+    for s in SCALES {
+        let mut model = Model::new();
+        let r = 1.5 * s;
+        let ball = ogeom_algo::make_sphere(&mut model, Frame::WORLD, r, T)
+            .unwrap()
+            .shape;
+        for (k, want) in [
+            (0.0, Containment::In),
+            (0.5, Containment::In),
+            (0.99, Containment::In),
+            (1.0, Containment::On),
+            (1.01, Containment::Out),
+            (1.5, Containment::Out),
+        ] {
+            let at = Point::new(a * k * r, b * k * r, c * k * r);
+            let found = classify_in_solid_exact(&model, &ball, at, T).unwrap();
+            assert_eq!(found, want, "ball at scale {s}, {k} of the radius");
+        }
+        let drum = ogeom_algo::make_cylinder(&mut model, Frame::WORLD, s, 2.0 * s, T)
+            .unwrap()
+            .shape;
+        for (at, want) in [
+            ((0.6 * 0.99, 0.8 * 0.99, 1.0), Containment::In),
+            ((0.6 * 1.01, 0.8 * 1.01, 1.0), Containment::Out),
+            ((0.6, 0.8, 1.0), Containment::On),
+            ((0.3, 0.4, 1.99), Containment::In),
+            ((0.3, 0.4, 2.0), Containment::On),
+            ((0.3, 0.4, 2.01), Containment::Out),
+        ] {
+            let point = Point::new(at.0 * s, at.1 * s, at.2 * s);
+            let found = classify_in_solid_exact(&model, &drum, point, T).unwrap();
+            assert_eq!(
+                found, want,
+                "cylinder at scale {s}, at {at:?} of the radius"
+            );
+        }
+    }
+}
+
+/// A ball's thickness read by a ray from its wall along the inward normal
+/// is its diameter, at every scale: the ray's far crossing is counted
+/// where a chord fixed at a micrometre, wider than the ball, turns it away.
+#[test]
+fn a_tiny_ball_is_as_thick_as_its_diameter() {
+    use ogeom_algo::thickness::{Method, Thickness, thickness_of_shape};
+    use ogeom_math::Vector;
+    let (a, b, c) = (0.6, 0.48, 0.64);
+    for s in SCALES {
+        let mut model = Model::new();
+        let r = 1.5 * s;
+        let ball = ogeom_algo::make_sphere(&mut model, Frame::WORLD, r, T)
+            .unwrap()
+            .shape;
+        let options = Thickness {
+            method: Method::Ray { cone: 0.0, rays: 1 },
+            ..Thickness::default()
+        };
+        let found = thickness_of_shape(
+            &model,
+            &ball,
+            &[Point::new(a * r, b * r, c * r)],
+            &[Vector::new(a, b, c)],
+            &options,
+        )
+        .unwrap();
+        let found = found[0].unwrap();
+        assert!(
+            (found - 2.0 * r).abs() <= 1e-9 * r,
+            "scale {s}: {found} against {}",
+            2.0 * r
+        );
+    }
+}
+
+/// Points within a loose edge's tolerance of it, or of its end, off the
+/// trims of the faces beside it, on a box 10 µm and 2 µm across and on one
+/// a millimetre across: each is on the boundary. A hundredth of a small
+/// box is finer than the edge's tolerance, and the chord its trims are read
+/// within is held at that tolerance, so a point that far off them is still
+/// within it.
+#[test]
+fn points_within_a_loose_edge_s_tolerance_are_on_a_small_box() {
+    use ogeom_algo::{Containment, classify_in_solid_exact};
+    use ogeom_core::Tolerance;
+    use ogeom_topo::{ShapeType, explore_unique};
+    for (a, w, d) in [
+        (0.01, 5e-4, 3e-4),
+        (0.01, 2e-4, 1.8e-4),
+        (0.002, 1e-4, 9e-5),
+        (1.0, 5e-4, 4.5e-4),
+    ] {
+        let mut model = Model::new();
+        let block = ogeom_algo::make_box(&mut model, Frame::WORLD, (a, a, a), T)
+            .unwrap()
+            .shape;
+        // The edge along x at y = 0, z = a.
+        let edge = explore_unique(&model, &block, ShapeType::Edge)
+            .unwrap()
+            .into_iter()
+            .find(|e| {
+                explore_unique(&model, e, ShapeType::Vertex)
+                    .unwrap()
+                    .iter()
+                    .all(|v| {
+                        let p = model.node(v).unwrap().data().as_vertex().unwrap().point;
+                        p.y.abs() <= 1e-12 && (p.z - a).abs() <= 1e-12
+                    })
+            })
+            .unwrap();
+        model.widen(&edge, Tolerance::new(w).unwrap()).unwrap();
+        for (what, at) in [
+            ("past the top's trim", Point::new(0.37 * a, -d, a)),
+            ("past the front's trim", Point::new(0.37 * a, 0.0, a + d)),
+            ("past the edge's end", Point::new(-d, 0.0, a)),
+        ] {
+            let found = classify_in_solid_exact(&model, &block, at, T).unwrap();
+            assert_eq!(
+                found,
+                Containment::On,
+                "box {a} across, edge at {w}, {d} {what}"
+            );
+        }
+    }
 }
