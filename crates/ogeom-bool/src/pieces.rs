@@ -517,14 +517,18 @@ pub(crate) fn pave_junctions(
         // A tolerant edge (a merged facet group's boundary, a fitted rail)
         // is met by a section up to its own radius off it, so the section's
         // end and the edge's split point are one junction that far apart,
-        // on either side of the edge.
+        // on either side of the edge. Where every feature is one only
+        // within what it states, a junction reaches no less than two
+        // confusions, the most two points each read within a confusion of
+        // it stand apart, rather than ten: a crossing of another face a
+        // layer of a few confusions off the edge is not gathered into it.
         let tolerant = e.tolerance > tol.confusion() * 1e2;
         let floor = if tolerant {
             e.tolerance * if stated() { 1.0 } else { 2.0 }
         } else {
             e.tolerance
         }
-        .max(tol.confusion() * 10.0);
+        .max(tol.confusion() * if stated() { 2.0 } else { 10.0 });
         let off = |face, p| off_face(ga, gb, face, p, tol);
         let along = along.get(&e.node).map_or(&[][..], Vec::as_slice);
         let ends = apart.map_or_else(Vec::new, |_| adjacent.edge_ends(from_a, e.node));
@@ -2343,10 +2347,8 @@ fn settled_runs(
     // twice states the same, so nothing is gathered or set apart. The walk
     // passes every solid an operand holds.
     let mut summed = 0.0;
-    let mut solids = true;
     for operand in operands {
         let mut loosest = tol.confusion();
-        let mut solid = false;
         let mut stack = vec![operand.node()];
         while let Some(at) = stack.pop() {
             let Some(node) = model.node_by_id(at) else {
@@ -2354,7 +2356,6 @@ fn settled_runs(
                     "shape refers to a node not in this model",
                 )));
             };
-            solid |= node.kind() == ShapeType::Solid;
             match node.data() {
                 ogeom_topo::NodeData::Face(data) => loosest = loosest.max(data.tolerance.get()),
                 _ if matches!(
@@ -2365,7 +2366,6 @@ fn settled_runs(
             }
         }
         summed += loosest;
-        solids &= solid;
     }
     let _summed = Summed(
         SUMMED.replace(summed),
@@ -2378,9 +2378,10 @@ fn settled_runs(
         FEATURES_STATE.replace(None),
     );
     // First with every feature one only within what it states, then, where
-    // that refuses, the attempts below. Only solids take it: an operand
-    // holding no solid bounds no layer for it to keep, and is left to the
-    // attempts below.
+    // that refuses, the attempts below. A sheet takes it as a solid does: a
+    // strip of a sheet between its trim and the other solid's section, or
+    // between two sections, is a layer as thin as the two stand apart, and
+    // the attempts below weld it shut within a hundred confusions.
     //
     // The attempt below is not run first with this one's decisions read
     // beside its own: the two differ in the values they make, not only in
@@ -2405,7 +2406,7 @@ fn settled_runs(
     // `MAY_BE_FLAT` cleared) is set only where that reads true, so a
     // search for that one flag finds each difference.
     let mut declined = false;
-    if solids {
+    {
         struct Restore(bool);
         impl Drop for Restore {
             fn drop(&mut self) {

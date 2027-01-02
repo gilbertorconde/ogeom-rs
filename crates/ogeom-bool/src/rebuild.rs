@@ -1832,7 +1832,10 @@ pub(crate) fn keep_face_boxes(model: &Model, faces: &[Shape]) -> OgeomResult<()>
 /// The kept pieces of a sheet sewn along the edges they share: one shell,
 /// or a compound of shells where they fall apart. Nothing is asked of the
 /// shells' closure. A sheet that is one face has its history in its
-/// pieces; a shell or a compound also becomes the result.
+/// pieces; a shell or a compound also becomes the result. Where every
+/// feature is one only within what it states, the ends are welded so
+/// too ([`Weld::Stated`]), as a solid's are: the floor of a hundred
+/// confusions would close a strip of the sheet thinner than that.
 pub(crate) fn assemble_sheet(
     model: &mut Model,
     fused: &GeneralFused,
@@ -1854,8 +1857,13 @@ pub(crate) fn assemble_sheet(
         return Ok(Built::new(empty, history));
     }
     let kept: Vec<(usize, bool)> = kept.iter().map(|&i| (i, false)).collect();
+    let welding = if crate::pieces::stated() {
+        Weld::Stated
+    } else {
+        Weld::Loosest
+    };
     let Rebuilt { faces, settled, .. } =
-        rebuilt_pieces(model, fused, &kept, &mut history, Weld::Loosest, tol)?;
+        rebuilt_pieces(model, fused, &kept, &mut history, welding, tol)?;
     let mut sewn = sew_around(model, &faces, &settled, tol)?;
     history = history.followed_by(&sewn.history);
     let joined = seam_join::join_across_seams(
