@@ -2909,9 +2909,14 @@ pub(crate) fn fill(
             // strand ends, unless the kept stop crosses nothing of that
             // crossing's face: the strand on that face ends at the kept stop
             // all the same, and the face's edge splits at the stop's foot.
+            // Where every feature is one only within what it states, two
+            // stops are one only within two confusions, not ten: a
+            // crossing of the other face's edge a layer of a few confusions
+            // off a crossing of this face's edge is a corner of its own.
             let mut speaks_for: Vec<(f64, f64, bool)> = Vec::with_capacity(trim_ts.len());
             {
-                let floor = (honest(section.tolerance, tol) * 3.0).max(tol.confusion() * 10.0);
+                let floor = (honest(section.tolerance, tol) * 3.0)
+                    .max(tol.confusion() * if stated_run { 2.0 } else { 10.0 });
                 let mut kept: Vec<f64> = Vec::with_capacity(trim_ts.len());
                 let mut held: Option<Point> = None;
                 for t in &trim_ts {
@@ -2943,9 +2948,14 @@ pub(crate) fn fill(
             // radius and the edge's: its tolerance is how far it may sit
             // from the true section, the shallow angle of the two surfaces
             // included, and a section leaving a rim it touches parts from it
-            // by more than that well inside the loose width.
+            // by more than that well inside the loose width. Where every
+            // feature is one only within what it states, an exact section
+            // runs along an edge only within two confusions of it: one a
+            // layer of a few confusions beside the edge bounds that layer.
             let hug_floor = if section.tolerance > 0.0 && !at_stated {
                 tol.confusion() * 1e3 * hug_share
+            } else if stated_run && section.tolerance <= 0.0 {
+                tol.confusion() * 2.0
             } else {
                 tol.confusion() * 10.0
             };

@@ -141,11 +141,9 @@ struct Volumes {
 }
 
 /// A wrong outcome a case is known to give, recorded so that a change to
-/// it is seen: a volume, or a refusal holding the words given. A volume
-/// recorded is still a valid shape's, and a case recording any outcome
-/// fails where it gives none of them.
+/// it is seen: a refusal holding the words given. A case recording any
+/// outcome fails where it gives none of them.
 enum Known {
-    Volume(f64),
     Refused(&'static str),
 }
 
@@ -236,16 +234,14 @@ fn every_way_in(
                                 volume_properties(&model, &built.shape, Deflection::default(), T)
                                     .map_or(0.0, |p| p.mass);
                             outcome = format!("a volume of {got:.12e}, where {want:.12e} is exact");
-                            recorded = known.iter().any(|k| {
-                                matches!(k, Known::Volume(v) if (got - place.volume(*v)).abs() <= within)
-                            });
+                            recorded = false;
                             // The thin operand itself, where the result is it,
                             // reads to `check` as enclosing no volume.
                             let flat =
                                 w <= SUMMED && diagnosis.to_string().contains("encloses no volume");
                             if !diagnosis.is_valid() && !flat {
                                 Err(format!("invalid, of volume {got:.12e}: {diagnosis}"))
-                            } else if !recorded && (got - want).abs() > within {
+                            } else if (got - want).abs() > within {
                                 Err(format!(
                                     "a volume of {got:.12e}, where {want:.12e} is exact"
                                 ))
@@ -1324,16 +1320,7 @@ fn a_box_standing_a_layer_off_a_notch_s_floor_fills_it_at_every_width() {
             common: 0.3 - 0.2 * d,
         },
         |d| 0.2 * d,
-        // Still wrong: under two microns the gap is filled in the fuse and
-        // the common, and the cut is refused by no name, but at 1e-6
-        // unturned and unscaled, or a tenth the size.
-        |place, w, d, name, _| match name {
-            _ if w >= KEPT_FROM => Vec::new(),
-            _ if w == 1e-6 && matches!(place.name, "world" | "moved" | "a tenth") => Vec::new(),
-            "fuse" => vec![Known::Volume(2.0 - 0.4 * d)],
-            "common" => vec![Known::Volume(0.3)],
-            _ => vec![Known::Refused("arrangement left no piece of the face")],
-        },
+        |_, _, _, _, _| Vec::new(),
     );
     assert!(failed.is_empty(), "{failed:#?}");
 }
