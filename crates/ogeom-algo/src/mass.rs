@@ -89,7 +89,9 @@ pub struct MassProperties {
     /// holds to about 1e-8 of its measure. A face far out in its surface's
     /// chart rounds so too: on a plane framed at the origin, by `eps` times
     /// the face's distance from the frame's origin. A face whose samples'
-    /// rounding keeps its integral from settling is left to the mesh.
+    /// rounding keeps its integral from settling is left to the mesh. The
+    /// ends each integral across the chart runs between round as well, by
+    /// `eps` times their size.
     ///
     /// The placement of the shape asked about does not enter: a shape
     /// moved, turned or mirrored by its own placement is measured where it
@@ -1005,17 +1007,8 @@ fn exact_volume_properties(
     let Moments {
         mass,
         first,
-        mut second,
+        second,
     } = total;
-    // The off-diagonal identity fills each pair twice, once from each axis;
-    // average them, which also symmetrizes rounding.
-    for i in 0..3 {
-        for j in (i + 1)..3 {
-            let mean = f64::midpoint(second.rows[i][j], second.rows[j][i]);
-            second.rows[i][j] = mean;
-            second.rows[j][i] = mean;
-        }
-    }
     if mass < 0.0 {
         ogeom_bail!(
             Construction,
@@ -1119,23 +1112,29 @@ impl Moments {
     /// Add one sample of the volume's boundary integral: the point `q`
     /// about the reference and the outward `n dA` there. The divergence
     /// theorem turns each volume integral into the flux of a field whose
-    /// divergence is its integrand.
+    /// divergence is its integrand: `q / 3` for the volume, `q_i q / 4`
+    /// for the first moment and `q_i q_j q / 5` for the second, the
+    /// divergence of `q` being three.
+    ///
+    /// Each field is the point's moment times `q . n`, so a face's share is
+    /// that of the cone from the reference to it, and no larger: a face
+    /// standing edge on to the reference adds nothing however far off it
+    /// lies. The faces' shares of a long thin solid then stay the size of
+    /// the solid's own moments, where fields along the axes, `q_i^2 / 2`
+    /// along `i`, load each end face of a solid `L` long with `L^3` that
+    /// cancels between its ends, and their rounding with it.
     fn add_flux(&mut self, q: Vector, n_da: Vector) {
-        self.mass += q.dot(n_da) / 3.0;
-        self.first += Vector::new(
-            q.x * q.x * n_da.x / 2.0,
-            q.y * q.y * n_da.y / 2.0,
-            q.z * q.z * n_da.z / 2.0,
-        );
+        let flux = q.dot(n_da);
+        self.mass += flux / 3.0;
+        self.first += q * (flux / 4.0);
         let d = [q.x, q.y, q.z];
-        let nd = [n_da.x, n_da.y, n_da.z];
+        let fifth = flux / 5.0;
         for i in 0..3 {
-            // Diagonal: int q_i^2 dV = surface int q_i^3 n_i / 3.
-            self.second.rows[i][i] += d[i] * d[i] * d[i] * nd[i] / 3.0;
-            // Off-diagonal: int q_i q_j dV = surface int q_i^2 q_j n_i / 2.
-            for j in 0..3 {
+            for j in i..3 {
+                let term = d[i] * d[j] * fifth;
+                self.second.rows[i][j] += term;
                 if i != j {
-                    self.second.rows[i][j] += d[i] * d[i] * d[j] * nd[i] / 2.0;
+                    self.second.rows[j][i] += term;
                 }
             }
         }
@@ -1490,11 +1489,20 @@ fn integrate_face<A: Clone>(
                 .clone()
                 .transformed(&ogeom_math::Transform::translation(-origin), tol)?;
             let local = split.unpoint(reference) - origin;
+            // A plane is sampled at offsets from the corner: a parameter
+            // far out in its chart would round each sample by `eps` times
+            // its size, which the second moments across the face read.
+            let flat = if matches!(moved, ogeom_geom::SurfaceGeometry::Plane(_)) {
+                Some(moved.point_d1_at(u0, v0, tol)?)
+            } else {
+                None
+            };
+            let (from_u, from_v) = if flat.is_some() { (u0, v0) } else { (0.0, 0.0) };
             let mut failure = None;
             for uw in u_breaks.windows(2) {
-                let (ua, ub) = (uw[0], uw[1]);
+                let (ua, ub) = (uw[0] - from_u, uw[1] - from_u);
                 for vw in v_breaks.windows(2) {
-                    let (va, vb) = (vw[0], vw[1]);
+                    let (va, vb) = (vw[0] - from_v, vw[1] - from_v);
                     // Nested Gauss with the callback fed directly: the outer
                     // integrand returns 0 and the samples carry the payload,
                     // with the weights recovered from unit integrands.
@@ -1503,7 +1511,10 @@ fn integrate_face<A: Clone>(
                             return;
                         }
                         let sample = (|| -> OgeomResult<()> {
-                            let (p, du, dv) = moved.point_d1_at(u, v, tol)?;
+                            let (p, du, dv) = match flat {
+                                Some((p, du, dv)) => (p + du * u + dv * v, du, dv),
+                                None => moved.point_d1_at(u, v, tol)?,
+                            };
                             let n_da = du.cross(dv) * (sign * weight);
                             contribute(&mut sums, split.arm(p, local), split.area(n_da), share);
                             Ok(())
