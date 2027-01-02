@@ -2456,13 +2456,8 @@ fn chart_end(
 }
 
 /// How far the pcurves carried onto `survivor` leave its curve beyond its
-/// stated tolerance, each lifted through its surface and measured against
-/// the curve at the same fraction of the way along, or where that is past
-/// the tolerance, against the nearest point of the curve's stretch, and
-/// bounded between samples by [`widest_refined`]; `None` where they keep
-/// within it.
-///
-/// [`widest_refined`]: crate::pcurve_gap::widest_refined
+/// stated tolerance, each lifted through its surface and bounded by
+/// [`carried_gap`]; `None` where they keep within it.
 fn carried_off(
     model: &Model,
     survivor: &Shape,
@@ -2520,27 +2515,13 @@ fn carried_off(
             let Some(pcurve) = model.geometry().pcurve(id) else {
                 ogeom_bail!(Dangling, "pcurve is not in this model");
             };
-            let gap = |f: f64| -> OgeomResult<Option<ogeom_math::Vector>> {
-                let on_curve = curve.point_at(range.0 + (range.1 - range.0) * f, tol)?;
+            let lifted = |f: f64| -> OgeomResult<Option<Point>> {
                 let uv = ogeom_geom::Curve2d::point_at(
                     pcurve,
                     prange.0 + (prange.1 - prange.0) * f,
                     tol,
                 )?;
-                let Ok(lifted) = ogeom_geom::Surface::point_at(surface, uv.x, uv.y, tol) else {
-                    return Ok(None);
-                };
-                let along = lifted - on_curve;
-                if along.magnitude() <= reach {
-                    return Ok(Some(along));
-                }
-                let (foot, off) =
-                    crate::pcurve_gap::nearest_point_on_stretch(curve, *range, lifted, tol)?;
-                Ok(Some(if off < along.magnitude() {
-                    lifted - curve.point_at(foot, tol)?
-                } else {
-                    along
-                }))
+                Ok(ogeom_geom::Surface::point_at(surface, uv.x, uv.y, tol).ok())
             };
             let mut breaks = crate::pcurve_gap::curve_breaks(curve, *range);
             breaks.extend(crate::pcurve_gap::pcurve_breaks(pcurve, prange));
@@ -2549,26 +2530,74 @@ fn carried_off(
             // widest, so it may read that much short; the edge's own measure
             // ([`crate::pcurve_gap::pcurve_gap`], the one every reader of the
             // edge holds it to) is taken too, and the wider stands.
-            let off = crate::pcurve_gap::widest_refined(
-                &gap,
-                &breaks,
-                reach,
-                tol.confusion(),
-                tol.parametric() / wide,
-            )?
-            .max(crate::pcurve_gap::pcurve_gap(
-                (curve, *range),
-                (pcurve, prange),
-                surface,
-                reach,
-                tol,
-            )?);
+            let off = carried_gap(curve, *range, &lifted, &breaks, wide, reach, tol)?.max(
+                crate::pcurve_gap::pcurve_gap(
+                    (curve, *range),
+                    (pcurve, prange),
+                    surface,
+                    reach,
+                    tol,
+                )?,
+            );
             if off > reach {
                 widest = Some(widest.map_or(off, |w| w.max(off)));
             }
         }
     }
     Ok(widest)
+}
+
+/// How far a carried pcurve stands off `curve` over `range`, `lifted`
+/// giving its point at each fraction of the way along (`None` where it
+/// cannot be had), bounded between samples with `reach` as the floor.
+///
+/// Each span is bounded against the curve's point at the same fraction,
+/// which stands no nearer than the nearest point, unless one of its
+/// samples stands past `reach` that way: that span, and every span halved
+/// from it, is bounded against the nearest point of the stretch
+/// ([`widest_refined_by_two`]), but where the points at the same fraction
+/// already settle it within the widest found. Where no sample stands past `reach`, the
+/// bound is the one the points at the same fraction give alone. No span
+/// mixes the two: far from the origin, a carried pcurve running a little
+/// ahead of the curve's pace stands as far from either point to within
+/// rounding while the two offsets part by its lead, and a bound choosing
+/// between them sample by sample near the tolerance never settles.
+/// Rounding still decides which reading a span takes where an offset at
+/// the same fraction stands at `reach` to within rounding.
+///
+/// [`widest_refined_by_two`]: crate::pcurve_gap::widest_refined_by_two
+fn carried_gap(
+    curve: &ogeom_geom::Curve,
+    range: (f64, f64),
+    lifted: &impl Fn(f64) -> OgeomResult<Option<Point>>,
+    breaks: &[f64],
+    wide: f64,
+    reach: f64,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    let at = |f: f64| range.0 + (range.1 - range.0) * f;
+    let along = |f: f64| -> OgeomResult<Option<ogeom_math::Vector>> {
+        let Some(point) = lifted(f)? else {
+            return Ok(None);
+        };
+        Ok(Some(point - curve.point_at(at(f), tol)?))
+    };
+    let nearest = |f: f64| -> OgeomResult<Option<ogeom_math::Vector>> {
+        let Some(point) = lifted(f)? else {
+            return Ok(None);
+        };
+        let (foot, _) = crate::pcurve_gap::nearest_point_on_stretch(curve, range, point, tol)?;
+        Ok(Some(point - curve.point_at(foot, tol)?))
+    };
+    crate::pcurve_gap::widest_refined_by_two(
+        &along,
+        &nearest,
+        reach,
+        breaks,
+        reach,
+        tol.confusion(),
+        tol.parametric() / wide,
+    )
 }
 
 /// A parametric representation running the other way.
@@ -5020,5 +5049,311 @@ mod tests {
             );
         }
         let _ = Vector::ZERO;
+    }
+
+    /// A circle of radius 0.03 a million from the origin, turned off every
+    /// axis, or the same circle at the origin.
+    fn rim(far: bool) -> (ogeom_math::Frame, ogeom_geom::Curve) {
+        let frame = if far {
+            Frame::new(
+                Point::new(1e6, 2e5, -1e6),
+                ogeom_math::Direction::new(Vector::new(1.0, 2.0, 3.0), T).unwrap(),
+                ogeom_math::Direction::new(Vector::new(2.0, -1.0, 0.0), T).unwrap(),
+                T,
+            )
+            .unwrap()
+        } else {
+            Frame::WORLD
+        };
+        let circle = ogeom_math::Circle::new(frame, 0.03, T).unwrap();
+        (frame, ogeom_geom::CircleCurve::new(circle).into())
+    }
+
+    /// [`carried_gap`] of the whole rim against a carried curve giving its
+    /// point at each angle, with the number of points it read; `None` for
+    /// the gap once more than `cap` are read.
+    fn rim_gap(
+        far: bool,
+        reach: f64,
+        cap: usize,
+        carried: impl Fn(&ogeom_math::Frame, &ogeom_geom::Curve, f64) -> Point,
+    ) -> (Option<f64>, usize) {
+        let (frame, curve) = rim(far);
+        let range = (0.0, core::f64::consts::TAU);
+        let read = core::cell::Cell::new(0_usize);
+        let lifted = |f: f64| -> OgeomResult<Option<Point>> {
+            read.set(read.get() + 1);
+            if read.get() > cap {
+                ogeom_bail!(NotDone, "more than {cap} points read");
+            }
+            Ok(Some(carried(&frame, &curve, range.1 * f)))
+        };
+        let gap = carried_gap(&curve, range, &lifted, &[], range.1, reach, T).ok();
+        (gap, read.get())
+    }
+
+    /// A curve standing 0.02 above the rim along its axis, two stated
+    /// tolerances off, its pace lagging the rim's by up to one and a half
+    /// radians and turning back where the lag grows fastest: every point
+    /// of it stands 0.02 from the rim, while the point at the same angle
+    /// stands up to nearly twice that off. The gap is bounded at 0.02 in a
+    /// few times as many points as the samples it starts from, at the
+    /// origin and a million from it.
+    #[test]
+    fn a_carried_curve_lagging_the_rim_s_pace_is_measured_to_its_nearest_point() {
+        for far in [false, true] {
+            for amp in [1.2, 1.3, 1.5] {
+                let (gap, read) = rim_gap(far, 1e-2, 256, |frame, curve, t| {
+                    curve.point_at(t - amp * t.sin(), T).unwrap() + frame.z().vector() * 0.02
+                });
+                assert!(read <= 256, "far {far}, amp {amp}: {read} points read");
+                assert!(
+                    gap.is_some_and(|gap| (gap - 0.02).abs() <= T.confusion()),
+                    "far {far}, amp {amp}: {gap:?}"
+                );
+            }
+        }
+    }
+
+    /// A circle standing out from the rim in its plane by the stated
+    /// tolerance, or by the rounding of a point a million from the origin
+    /// either side of it, and running ahead of the rim's pace: the point
+    /// at the same angle stands off by the lead across the tolerance, the
+    /// nearest point within it, and the two lengths are equal to within
+    /// rounding all round. The gap is bounded at the stand-off in about as
+    /// many points as an offset turning with the rim needs to settle at all,
+    /// a couple of thousand.
+    #[test]
+    fn a_carried_curve_at_the_stated_tolerance_running_ahead_is_measured_in_few_points() {
+        let reach = 1e-2;
+        for lead in [2.2e-7, 1e-6, 1e-5] {
+            for d in [reach - 5e-9, reach, reach + 5e-9] {
+                let (gap, read) = rim_gap(true, reach, 2_300, |frame, curve, t| {
+                    let p = curve.point_at(t + lead / 0.03, T).unwrap();
+                    p + (p - frame.origin()) * (d / 0.03)
+                });
+                assert!(
+                    read <= 2_300,
+                    "lead {lead:e}, stand-off {d}: {read} points read"
+                );
+                assert!(
+                    gap.is_some_and(|gap| (gap - d).abs() <= T.confusion()),
+                    "lead {lead:e}, stand-off {d}: {gap:?}"
+                );
+            }
+        }
+    }
+
+    /// A bound on a gap that never settles, a wave far finer than the
+    /// parameter's resolution, stops at the span after its watch is
+    /// cancelled: the gap refuses any sample read later.
+    #[test]
+    fn a_cancelled_watch_stops_the_bound_between_samples() {
+        let watch = ogeom_core::progress::Watch::new();
+        let stop = watch.canceller();
+        let read = core::cell::Cell::new(0_usize);
+        let gap = |f: f64| -> OgeomResult<Option<Vector>> {
+            read.set(read.get() + 1);
+            if read.get() == 100 {
+                stop.cancel();
+            }
+            if read.get() > 101 {
+                ogeom_bail!(NotDone, "read past the cancel");
+            }
+            Ok(Some(Vector::new((f * 1e12).sin(), 0.0, 0.0)))
+        };
+        let out = ogeom_core::progress::watched(&watch, || {
+            crate::pcurve_gap::widest_refined(&gap, &[], 0.0, 1e-7, 1e-15)
+        });
+        assert!(
+            matches!(out, Err(ogeom_core::OgeomError::Cancelled)),
+            "{out:?}"
+        );
+        assert!(read.get() <= 101, "{} samples read", read.get());
+    }
+
+    /// A strip of the plane between `x = 0` and `x = length`, on the side
+    /// `side` of the curve `bottom`, which runs from the origin to
+    /// `(length, 0, 0)` over `[0, 1]`; `trace` is its pcurve on the strip's
+    /// plane, whose frame faces `z` or `-z` so that the strip faces out
+    /// the same way on either side.
+    fn strip_beside(
+        model: &mut Model,
+        length: f64,
+        side: f64,
+        bottom: ogeom_geom::Curve,
+        trace: ogeom_geom::PlanarCurve,
+    ) -> Shape {
+        use ogeom_geom::{Line2d, LineCurve};
+        let z = if side > 0.0 {
+            ogeom_math::Direction::Z
+        } else {
+            -ogeom_math::Direction::Z
+        };
+        let frame = Frame::new(Point::ORIGIN, z, ogeom_math::Direction::X, T).unwrap();
+        let surface = model
+            .geometry_mut()
+            .add_surface(PlaneSurface::new(Plane::new(frame)).into());
+        let at = |x: f64, y: f64| Point::new(x, y, 0.0);
+        let corners = [
+            at(0.0, 0.0),
+            at(length, 0.0),
+            at(length, side),
+            at(0.0, side),
+        ];
+        let uv = |p: Point| ogeom_math::Point2::new(p.x, side * p.y);
+        let vertices: Vec<Shape> = corners
+            .iter()
+            .map(|p| crate::make_vertex(model, *p).shape)
+            .collect();
+        let first =
+            crate::make_edge_between(model, bottom, (0.0, 1.0), &vertices[0], &vertices[1], T)
+                .unwrap()
+                .shape;
+        crate::attach_pcurve(
+            model,
+            &first,
+            trace,
+            surface,
+            Location::identity(),
+            (0.0, 1.0),
+        )
+        .unwrap();
+        let mut edges = vec![first];
+        for k in 1..4 {
+            let (a, b) = (corners[k], corners[(k + 1) % 4]);
+            let edge = crate::make_edge_between(
+                model,
+                LineCurve::segment(a, b, T).unwrap().into(),
+                (0.0, a.distance(b)),
+                &vertices[k],
+                &vertices[(k + 1) % 4],
+                T,
+            )
+            .unwrap()
+            .shape;
+            crate::attach_pcurve(
+                model,
+                &edge,
+                Line2d::segment(uv(a), uv(b), T).unwrap().into(),
+                surface,
+                Location::identity(),
+                (0.0, a.distance(b)),
+            )
+            .unwrap();
+            edges.push(edge);
+        }
+        let wire = make_wire(model, &edges, T).unwrap().shape;
+        crate::make_face_on(model, surface, std::slice::from_ref(&wire), T)
+            .unwrap()
+            .shape
+    }
+
+    /// Two strips of the plane either side of a wave, a cubic B-spline
+    /// through `poles` poles on `y = 0.3 sin(6 pi x / 10)` for `x` from 0 to
+    /// 10, each with its own copy of it on the same knots. The second copy
+    /// stands off by `0.6e-7 sin(pi f spans)` (within the edges' stated
+    /// 1e-7) plus `bumps` bumps rising to `high`, each over `share` of
+    /// its length: one from `f = 0.4`, more evenly spaced. Sewn within 1e-5, the strips join along the
+    /// wave, and the kept edge states at least the widest the copies part.
+    /// Nearest points are searched only about the bumps, and no further
+    /// where a bump's flank adds nothing to the widest found: each wave
+    /// keeps to its own count, where searching all along the wave takes
+    /// over 2,000 on the finest.
+    #[test]
+    fn a_wave_two_copies_part_past_the_tolerance_over_bumps_is_searched_about_the_bumps() {
+        use ogeom_geom::{BSpline2d, BSplineCurve};
+        use ogeom_math::{KnotVector, Point2};
+        let length = 10.0;
+        for (poles, bumps, high, share, most) in [
+            (50_u32, 1_u32, 2e-7, 0.05, 120),
+            (200, 1, 2e-7, 0.01, 120),
+            (1000, 1, 2e-7, 0.01, 120),
+            (1000, 1, 2e-7, 0.05, 160),
+            (1000, 20, 1.05e-7, 0.01, 130),
+            (1000, 50, 1.2e-7, 0.005, 510),
+            (1000, 100, 1.05e-7, 0.004, 510),
+        ] {
+            let wave = format!("{poles} poles, {bumps} bump(s) of {high:e} over {share}");
+            let spans = f64::from(poles - 3);
+            let knots = KnotVector::clamped_uniform(3, usize::try_from(poles).unwrap()).unwrap();
+            let xs: Vec<f64> = (0..poles)
+                .map(|i| length * f64::from(i) / f64::from(poles - 1))
+                .collect();
+            let off = |x: f64| {
+                let f = x / length;
+                // How far `f` lies from the middle of the bump nearest it.
+                let from = if bumps == 1 {
+                    (f - 0.40 - share / 2.0).abs()
+                } else {
+                    let n = f64::from(bumps);
+                    ((f * n).fract() - 0.5).abs() / n
+                };
+                let bump = if from <= share / 2.0 {
+                    high * (core::f64::consts::PI * from / share).cos()
+                } else {
+                    0.0
+                };
+                0.6e-7 * (core::f64::consts::PI * f * spans).sin() + bump
+            };
+            let mut model = Model::new();
+            let mut faces = Vec::new();
+            let mut copies = Vec::new();
+            for (side, with) in [(-1.0, 0.0), (1.0, 1.0)] {
+                let mut ys: Vec<f64> = xs
+                    .iter()
+                    .map(|&x| {
+                        0.3 * (core::f64::consts::TAU * 3.0 * x / length).sin() + with * off(x)
+                    })
+                    .collect();
+                ys[0] = 0.0;
+                *ys.last_mut().unwrap() = 0.0;
+                let curve = BSplineCurve::new(
+                    knots.clone(),
+                    xs.iter()
+                        .zip(&ys)
+                        .map(|(&x, &y)| Point::new(x, y, 0.0))
+                        .collect(),
+                    T,
+                )
+                .unwrap();
+                let trace = BSpline2d::new(
+                    knots.clone(),
+                    xs.iter()
+                        .zip(&ys)
+                        .map(|(&x, &y)| Point2::new(x, side * y))
+                        .collect(),
+                    T,
+                )
+                .unwrap();
+                let curve: ogeom_geom::Curve = curve.into();
+                copies.push(curve.clone());
+                faces.push(strip_beside(&mut model, length, side, curve, trace.into()));
+            }
+            let parted = (0..=4096)
+                .map(|k| {
+                    let p = copies[1].point_at(f64::from(k) / 4096.0, T).unwrap();
+                    crate::pcurve_gap::nearest_on_stretch(&copies[0], (0.0, 1.0), p, T).unwrap()
+                })
+                .fold(0.0_f64, f64::max);
+            crate::pcurve_gap::SEARCHES.with(|n| n.set(0));
+            let sewn = sew_within(&mut model, &faces, 1e-5, T).unwrap();
+            let searched = crate::pcurve_gap::SEARCHES.with(core::cell::Cell::get);
+            assert_eq!(sewn.joined, 1, "{wave}");
+            let edge = shared_edge(&model, &sewn);
+            let stated = model
+                .node(&edge)
+                .unwrap()
+                .data()
+                .as_edge()
+                .unwrap()
+                .tolerance
+                .get();
+            assert!(
+                stated >= parted,
+                "{wave}: states {stated:e}, parted {parted:e}"
+            );
+            assert!(searched <= most, "{wave}: {searched} searches");
+        }
     }
 }

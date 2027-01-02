@@ -32,6 +32,7 @@ mod boolean_chart_offsets;
 mod boolean_coaxial_pad;
 mod boolean_contact;
 mod boolean_contact_column;
+mod boolean_far_loose_dip;
 mod boolean_far_nappe;
 mod boolean_folded_rings;
 mod boolean_grazing_drill;
