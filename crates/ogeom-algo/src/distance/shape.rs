@@ -142,8 +142,11 @@ impl Target {
             }
         }
         let solid = if sign {
-            let chord = crate::classify::exact_ring_chord(tol);
-            match SolidBoundary::of(model, shape, chord, tol) {
+            match SolidBoundary::at_its_size(
+                model,
+                |chord| SolidBoundary::of(model, shape, chord, tol),
+                tol,
+            ) {
                 Ok(solid) => Some(solid),
                 // An open boundary has no inside to classify against.
                 Err(OgeomError::Construction(_)) => None,

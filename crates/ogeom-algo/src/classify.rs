@@ -750,6 +750,11 @@ impl SolidMesh {
 /// the trim it crossed, lies *in* a face's surface, or passes through a
 /// pole or an apex, is not patched into a count; the ray is abandoned and
 /// the next direction tried. Six directions, deterministic, none axis-aligned.
+/// A crossing is near a trim within the chord the trims are drawn at: ten
+/// thousand confusion distances, or on a solid under a tenth of a
+/// millimetre across in its faces' own frames, a hundredth of that extent,
+/// never under ten confusion distances or the loosest tolerance an edge or
+/// vertex of the solid states.
 /// Where all six are abandoned, the point's winding number against the
 /// faces' meshes answers, where the point stands clear of the band between
 /// each face and its mesh and the number is within a hundredth of zero or
@@ -769,10 +774,17 @@ pub fn classify_in_solid_exact(
     point: Point,
     tol: Tolerances,
 ) -> OgeomResult<Containment> {
-    classify_in_solid_exact_banded(model, solid, point, exact_ring_chord(tol), tol)
+    SolidBoundary::at_its_size(
+        model,
+        |chord| SolidBoundary::of_kept(model, solid, chord, false, tol),
+        tol,
+    )?
+    .holds(model, point, tol)
 }
 
-/// The ring chord [`classify_in_solid_exact`] prepares a boundary at.
+/// The ring chord [`classify_in_solid_exact`] prepares a boundary at on a
+/// solid a tenth of a millimetre across or more: ten thousand confusion
+/// distances. A smaller solid is read at [`Prepared::sized_chord`].
 pub(crate) fn exact_ring_chord(tol: Tolerances) -> f64 {
     tol.confusion() * 1e4
 }
@@ -1462,9 +1474,67 @@ struct Prepared {
     /// The places among `faces` of those the model kept no box for, each
     /// bounded from its geometry.
     unboxed: Vec<usize>,
+    /// [`Prepared::sized_chord`], found when first asked.
+    sized: std::sync::OnceLock<f64>,
 }
 
 impl Prepared {
+    /// The chord a point is classified at against this solid
+    /// ([`SolidBoundary::at_its_size`]), in the faces' own frames, where
+    /// their rings are drawn and their bands read.
+    ///
+    /// The solid's extent is read in the frame of the face whose placement
+    /// shrinks it most, or grows it least, where the solid reads largest:
+    /// a part built large and shrunk by its placement reads large there,
+    /// and one built small and grown reads small. Faces placed at other
+    /// scales read the solid smaller in their own frames, so the chord is
+    /// coarser against them, never finer.
+    ///
+    /// At a tenth of a millimetre or more in the model's unit, whatever
+    /// scale the tolerances are read at, the chord is [`exact_ring_chord`].
+    /// Below, it is a hundredth of that extent, never under ten confusion
+    /// distances, nor under the loosest tolerance an edge or vertex of the
+    /// solid states, read in that same frame: a point on a face's surface
+    /// past its trim by no more than that tolerance reads on the boundary,
+    /// as at the ordinary chord. It is never over [`exact_ring_chord`].
+    ///
+    /// # Errors
+    ///
+    /// As reading the faces' placements and the tolerances their edges and
+    /// vertices state.
+    fn sized_chord(&self, model: &Model, tol: Tolerances) -> OgeomResult<f64> {
+        if let Some(&sized) = self.sized.get() {
+            return Ok(sized);
+        }
+        let ordinary = exact_ring_chord(tol);
+        // How far each face's placement carries its own frame into space,
+        // the least of them.
+        let mut least = f64::INFINITY;
+        for face in &self.faces {
+            let scale = if face.face.location().is_identity() {
+                1.0
+            } else {
+                face.face.transform(model.datums())?.scale_factor().abs()
+            };
+            least = least.min(scale);
+        }
+        let extent = self.extent / least;
+        let sized = if extent < 1e-1 / tol.unit() {
+            let mut loosest = 0.0_f64;
+            for face in &self.faces {
+                loosest = loosest.max(face.rim(model)?);
+            }
+            ordinary.min(
+                (extent * 1e-2)
+                    .max(tol.confusion() * 1e1)
+                    .max(loosest / least),
+            )
+        } else {
+            ordinary
+        };
+        Ok(*self.sized.get_or_init(|| sized))
+    }
+
     /// The faces' bounds in a tree: see [`FaceBoxes`].
     fn boxes(&self) -> &FaceBoxes {
         self.boxes.get_or_init(|| {
@@ -1772,6 +1842,7 @@ impl SolidBoundary {
                 places: std::sync::OnceLock::new(),
                 boxes: std::sync::OnceLock::new(),
                 unboxed,
+                sized: std::sync::OnceLock::new(),
             },
             taken,
         ))
@@ -1781,6 +1852,28 @@ impl SolidBoundary {
     /// the model keeps it or as found from its geometry.
     pub(crate) fn extent(&self) -> f64 {
         self.prepared.extent
+    }
+
+    /// The boundary `prepare` gives at [`exact_ring_chord`], or at
+    /// [`Prepared::sized_chord`] where the solid prepared there reads
+    /// shorter.
+    ///
+    /// # Errors
+    ///
+    /// As `prepare`, and as reading the faces' placements and the
+    /// tolerances their edges and vertices state.
+    pub(crate) fn at_its_size(
+        model: &Model,
+        prepare: impl Fn(f64) -> OgeomResult<Self>,
+        tol: Tolerances,
+    ) -> OgeomResult<Self> {
+        let chord = exact_ring_chord(tol);
+        let boundary = prepare(chord)?;
+        let sized = boundary.prepared.sized_chord(model, tol)?;
+        if sized < chord {
+            return prepare(sized);
+        }
+        Ok(boundary)
     }
 
     /// The cache this boundary casts its rays through.
@@ -3563,6 +3656,68 @@ fn segment_meets(bound: &Aabb, a: Point, b: Point) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The chord `solid` is classified at under `tol`.
+    fn sized_chord_of(model: &Model, solid: &Shape, tol: Tolerances) -> f64 {
+        SolidBoundary::at_its_size(
+            model,
+            |chord| SolidBoundary::of_kept(model, solid, chord, false, tol),
+            tol,
+        )
+        .unwrap()
+        .prepared
+        .ring_chord
+    }
+
+    /// A torus built at radii 30 and 10 and shrunk a hundred thousand
+    /// times by its placement is classified at the chord it is unshrunk:
+    /// its rings are drawn in its own frame, where it is as large as ever.
+    /// One built at radii 3e-4 and 1e-4 is classified at a finer chord, and
+    /// grown a hundred thousand times by its placement, at that chord to a
+    /// thousandth: the grown faces' boxes are found again from the
+    /// geometry, a little wider than the boxes the model keeps.
+    #[test]
+    fn the_sized_chord_is_read_in_the_faces_own_frames() {
+        let t = Tolerances::millimetres();
+        let scaled = |model: &mut Model, solid: &Shape, by: f64| {
+            let by = ogeom_math::Transform::scaling(Point::ORIGIN, by, t).unwrap();
+            crate::transformed(model, solid, by).unwrap().shape
+        };
+        let mut model = Model::new();
+        let large = crate::make_torus(&mut model, ogeom_math::Frame::WORLD, 30.0, 10.0, t)
+            .unwrap()
+            .shape;
+        let shrunk = scaled(&mut model, &large, 1e-5);
+        assert_eq!(sized_chord_of(&model, &large, t), exact_ring_chord(t));
+        assert_eq!(sized_chord_of(&model, &shrunk, t), exact_ring_chord(t));
+        let small = crate::make_torus(&mut model, ogeom_math::Frame::WORLD, 3e-4, 1e-4, t)
+            .unwrap()
+            .shape;
+        let grown = scaled(&mut model, &small, 1e5);
+        let fine = sized_chord_of(&model, &small, t);
+        assert!(fine < 2e-2 * exact_ring_chord(t), "{fine}");
+        let grown = sized_chord_of(&model, &grown, t);
+        assert!(
+            (grown - fine).abs() <= 1e-3 * fine,
+            "{grown} against {fine}"
+        );
+    }
+
+    /// A ball of radius 1 is classified at ten thousand confusion distances
+    /// of the tolerances it is asked at, read at the model's scale or
+    /// loosened a thousand times: its size is a length in the model's
+    /// unit, not a count of confusion distances.
+    #[test]
+    fn an_ordinary_ball_keeps_the_ordinary_chord_at_loosened_tolerances() {
+        let t = Tolerances::millimetres();
+        let mut model = Model::new();
+        let ball = crate::make_sphere(&mut model, ogeom_math::Frame::WORLD, 1.0, t)
+            .unwrap()
+            .shape;
+        for tol in [t, t.read_at(1e-3).unwrap()] {
+            assert_eq!(sized_chord_of(&model, &ball, tol), exact_ring_chord(tol));
+        }
+    }
 
     #[test]
     fn the_closing_segment_counts_at_the_scaled_band_limit() {
