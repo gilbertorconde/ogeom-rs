@@ -273,7 +273,10 @@ pub(crate) fn below_a_floor(
                 continue;
             }
             let inward = seat.leg(k, tol)?;
-            let Some(outer) = model.children_of(&seat.faces[k])?.into_iter().next() else {
+            let Some(outer) = crate::support::wires_outer_first(model, &seat.faces[k], tol)?
+                .into_iter()
+                .next()
+            else {
                 continue;
             };
             for side in explore_unique(model, &outer, ShapeType::Edge)? {
@@ -479,7 +482,10 @@ fn strip_holds_a_floor(
         }
         best.map(|(_, foot, along, contact)| (foot, along, contact))
     };
-    let Some(outer) = model.children_of(&read.faces[k])?.into_iter().next() else {
+    let Some(outer) = crate::support::wires_outer_first(model, &read.faces[k], tol)?
+        .into_iter()
+        .next()
+    else {
         return Ok(false);
     };
     for side in explore_unique(model, &outer, ShapeType::Edge)? {
@@ -701,7 +707,7 @@ fn strip_crosses_a_floor(
             _ => false,
         })
     };
-    let wires = model.children_of(face)?;
+    let wires = crate::support::wires_outer_first(model, face, tol)?;
     for (k, wire) in wires.iter().enumerate() {
         let sides = explore_unique(model, wire, ShapeType::Edge)?;
         if k > 0 {

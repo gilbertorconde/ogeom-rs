@@ -101,6 +101,7 @@ mod polyhedral_chamfer;
 mod radius_per_edge;
 mod refit_round;
 mod refusal_culprits;
+mod restated_wires;
 mod rim_arc_sharp_vertex;
 mod rim_bounds;
 mod rim_past_half_radius;

@@ -1,0 +1,3 @@
+- **Fixed: a blend reads a face's wires the same whichever way the face states them.**
+  - A face may hold a wire turned over, its edges listed from last to first, or list a hole before its outer boundary, as `.brep` files do. A round of a bore's mouth on such a face was refused, down to a plain plate, though `check` passes the solid.
+  - A bevel longer than its face, over a concave floor, is refused by name. Where the face listed a hole first the refusal was missed, and a solid cut below the floor came back.
