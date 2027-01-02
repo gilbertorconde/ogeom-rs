@@ -1775,9 +1775,11 @@ type PlacedCurves = ogeom_core::FastMap<Occurrence, (ogeom_geom::Curve, (f64, f6
 /// however its faces are turned, and is reported as disagreeing.
 ///
 /// The comparison ties faces into sets, and says nothing about one set
-/// against another: a face the walks cannot be read on (a station at a
-/// cone's apex, where the surface has no normal, a trim that is no closed
-/// loop) is a set of its own, and so is each closed shell. A face with a
+/// against another: a face the walks cannot be read on (a trim that is no
+/// closed loop, a station whose material lies along its edge) is a set of
+/// its own, and so is each closed shell. A station where the surface has
+/// no normal (a ball's pole, a cone's apex) says nothing either way, and
+/// the face is read at its other stations. A face with a
 /// wire winding its chart that its loops cannot read (see
 /// [`FaceWalk::Wound`]) is reported as disagreeing. Turning a whole
 /// set over turns its share of the volume over without any edge noticing,
@@ -2045,8 +2047,14 @@ fn face_walks(
             let at = crate::mass_chart::into_domain(&placed, at);
             let (du, dv) = placed.d1_at(at.x, at.y, tol)?;
             let raw = du.cross(dv);
+            // A station where the surface has no normal (a ball's pole, a
+            // cone's apex) says nothing either way, and is passed over:
+            // the face's other stations still read, each on its own.
+            if raw.magnitude() <= tol.angular() {
+                continue;
+            }
             let inward = du * toward.x + dv * toward.y;
-            if raw.magnitude() <= tol.angular() || inward.magnitude() <= tol.angular() {
+            if inward.magnitude() <= tol.angular() {
                 return Ok(FaceWalk::Unread);
             }
             let out = raw / raw.magnitude() * flag;
@@ -2216,7 +2224,7 @@ fn face_walks(
             let (du, dv) = placed.d1_at(at.x, at.y, tol)?;
             let raw = du.cross(dv);
             if raw.magnitude() <= tol.angular() {
-                return Ok(FaceWalk::Unread);
+                continue;
             }
             let out = raw / raw.magnitude() * flag;
             // Which way the material lies from this point of the
