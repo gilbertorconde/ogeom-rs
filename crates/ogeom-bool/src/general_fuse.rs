@@ -491,6 +491,9 @@ fn fused_as(
         // and how far its members reach: the strands ending at a member are
         // carried onto it below.
         let mut gathered: Vec<(Point, Point2, f64)> = Vec::new();
+        // Where the run keeps corners apart, each edge's stops with the
+        // crossings of the paves each stands for, by edge.
+        let mut stop_crossings: Vec<Vec<(f64, Vec<Crossing>)>> = vec![Vec::new(); face.edges.len()];
         for (ei, e) in face.edges.iter().enumerate() {
             let mut stops = vec![e.crange.0];
             if let Some(ts) = paves.get(&e.node) {
@@ -515,6 +518,9 @@ fn fused_as(
                         gathered.push((c.at, chart, c.span + c.honesty));
                     }
                     stops.push(c.t);
+                    if apart.is_some() && !c.crossed.is_empty() {
+                        stop_crossings[ei].push((c.t, c.crossed));
+                    }
                 }
             }
             stops.push(e.crange.1);
@@ -1026,12 +1032,12 @@ fn fused_as(
                 .fold(face.tolerance, |acc, hole| acc.max(hole.doubt))
                 .min(doubt_of(face, stated))
         };
-        // The least the face's chart holds two nodes apart by: on a plane,
-        // whose chart is lengths, two confusions where every feature is one
-        // only within what it states, which is what two points each within
-        // a confusion of one point keep between them.
-        let snap_floor = if stated && matches!(face.surface, SurfaceGeometry::Plane(_)) {
-            tol.confusion() * 2.0
+        // The least the face's chart holds two nodes apart by: where every
+        // feature is one only within what it states, the least two
+        // confusions span in the chart, so that two nodes it joins stand
+        // within two confusions in space (see `stated_snap`).
+        let snap_floor = if stated {
+            crate::stated_snap(&face.surface, tol)
         } else {
             param_snap(&face.surface, tol)
         };
@@ -1295,14 +1301,21 @@ fn fused_as(
                     } else {
                         range.1
                     };
-                    [e.crange.0, e.crange.1]
+                    let mut held = [e.crange.0, e.crange.1]
                         .iter()
                         .position(|&end| end == stop)
                         .and_then(|k| e.vertex_nodes[k].map(|node| (k, node)))
                         .map_or_else(
                             || adjacent.on_edge(from_a, e.node, q),
                             |(k, node)| adjacent.at_vertex(from_a, node, e.vertices[k]),
-                        )
+                        );
+                    // A stop the paves split the edge at is a corner of
+                    // each face their sections crossed it on too.
+                    if let Some((_, across)) = stop_crossings[edge].iter().find(|(t, _)| *t == stop)
+                    {
+                        held.extend(across.iter().cloned());
+                    }
+                    held
                 }
                 _ => Vec::new(),
             })
@@ -3320,7 +3333,8 @@ impl Adjacent {
 /// each corner must stand off the other face's surface by more than the
 /// two faces state (each no less than the confusion the run reads at)
 /// and the two corners' honesty, summed, past rounding: a crossing lies
-/// within its honesty of its own face's surface, and a vertex or a point
+/// within its honesty of its own face's surface, or within how far off it
+/// it is proven to stand where that is nearer, and a vertex or a point
 /// of an edge as far off it as it is measured to. Each corner is then a
 /// point of its own face that is no point of the other, so the two surfaces
 /// stand that far apart at both, and one vertex for the two would be a
@@ -3372,7 +3386,14 @@ pub(crate) fn faces_apart(
     let off = |face: &GFace, p: Point| {
         ogeom_algo::project_on_surface(&face.surface, p, 16, tol).map(|foot| foot.distance)
     };
+    // A crossing stated looser than the run's confusion (a fitted
+    // section's) may stand nearer its own face than that: where how near
+    // is proven, the nearer bound serves.
     let honesty = |corner: &Crossing, own: &GFace| match corner.honesty {
+        Some(h) if h > tol.confusion() => {
+            Ok(crate::pieces::off_by_at_most(&own.surface, corner.at, tol)
+                .map_or(h, |proven| proven.min(h)))
+        }
         Some(h) => Ok(h),
         None => off(own, corner.at),
     };
