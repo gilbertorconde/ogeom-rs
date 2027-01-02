@@ -10,6 +10,7 @@ mod distance;
 mod extend_face;
 mod frames;
 mod history_properties;
+mod leaning_planes;
 mod medial;
 mod medial_graph;
 mod multiface_sweep;

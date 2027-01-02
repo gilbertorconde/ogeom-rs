@@ -16,6 +16,7 @@ mod boolean_shallow_chord;
 mod boolean_slit;
 mod boolean_spline_sided_prism;
 mod contact;
+mod far_thin_wall_mass;
 mod hug_without_corner;
 mod left_handed;
 mod marched_fuse;

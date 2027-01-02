@@ -9,7 +9,8 @@
 //! ```
 //!
 //! so each quadrature node on a boundary loop carries an inner integral
-//! along `u` from a fixed `u_ref` to the node. Every sample of that inner
+//! along `u` from a fixed `u_ref` to the node (on a plane, from a line
+//! through the face; see [`Base`]). Every sample of that inner
 //! integral is a point of the surface with its `n dA` and a weight, which
 //! is what the mass accumulators take: the region is never meshed and its
 //! boundary is the exact pcurves, whatever surface and whatever trim.
@@ -358,7 +359,7 @@ pub(crate) struct ChartFace {
     /// The face's orientation: `-1` where it uses its surface reversed.
     sign: f64,
     /// Where the inner integrals start.
-    u_ref: f64,
+    base: Base,
     /// Whether the chart is read transposed (see [`transposed_chart`]):
     /// its `u` is a spline's parameter with few knot lines, not an angle,
     /// and an inner integral is cut at those lines only.
@@ -383,9 +384,9 @@ pub(crate) struct ChartFace {
     /// loop's sign. A fitted pcurve may end anywhere within its edge's
     /// tolerance of the vertex, and an open loop's integral depends on
     /// where the inner integrals start: a step of `dv` costs the strip from
-    /// `u_ref` across, the chart's whole width on a face wrapping round its
+    /// the start across, the chart's whole width on a face wrapping round its
     /// axis. Closed by these steps, every loop measures the region it
-    /// bounds whatever `u_ref` is.
+    /// bounds wherever they start.
     bridges: Vec<(Point2, Vector2, f64)>,
     /// Where a piece with a strip meets the next, the polygon closing the
     /// strips' ends onto the curves' ends (see [`corner`]), and the sign
@@ -757,6 +758,7 @@ fn loops_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Option<
     } else {
         walked.lo.x.clamp(u0, u1)
     };
+    let base = base_of(&walked.placed, &walked.loops, u_ref, tol)?;
     let knot_lines = knot_lines(&walked.placed);
     let Walked {
         placed,
@@ -847,11 +849,130 @@ fn loops_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Option<
         surface: placed,
         loops,
         sign,
-        u_ref,
+        base,
         swapped,
         scale,
         split,
     }))
+}
+
+/// The line of the chart the inner integrals start from: `u = u_ref +
+/// slope (v - v_ref)`.
+///
+/// Green's theorem holds for any such start, `F(u, v)` being the integral
+/// along `u` from the line to `(u, v)`, whose derivative in `u` is the
+/// integrand wherever the line stands. What the start changes is how much
+/// chart the inner integrals sweep: a long face lying across the chart's
+/// axes, a strip `L` long and `w` wide at an angle, sweeps strips up to
+/// `L` long from a fixed `u`, some `L^2` of chart that cancels down to the
+/// face's `L w`, and each sample's rounding, `eps L` in a chart of size
+/// `L`, comes back amplified by `L / w` in the sum. Started from the
+/// face's own long direction, the strips are as wide as the face.
+///
+/// Only a plane leans its start: its integrand is a polynomial in the
+/// chart, and so is `F` started from a line, of the same degree. On any
+/// other surface the start stands at a fixed `u`, where a closed chart's
+/// whole turns are counted from.
+#[derive(Clone, Copy)]
+struct Base {
+    u_ref: f64,
+    slope: f64,
+    v_ref: f64,
+}
+
+impl Base {
+    /// The start of the inner integral at `v`.
+    fn at(&self, v: f64) -> f64 {
+        if self.slope == 0.0 {
+            self.u_ref
+        } else {
+            self.u_ref + self.slope * (v - self.v_ref)
+        }
+    }
+}
+
+/// Where the inner integrals of a face bounded by `loops` start: at
+/// `u_ref`, or on a plane along the line through the face's boundary that
+/// `u` follows best over `v` (the least-squares fit of `u` on `v`, each
+/// stretch weighted by how far it climbs in `v`), kept inside the chart's
+/// box, where that line sweeps less than half the chart a fixed start
+/// does. Either start is exact; the one sweeping less rounds less.
+fn base_of(
+    placed: &SurfaceGeometry,
+    loops: &[(Vec<Segment>, f64)],
+    u_ref: f64,
+    tol: Tolerances,
+) -> OgeomResult<Base> {
+    let fixed = Base {
+        u_ref,
+        slope: 0.0,
+        v_ref: 0.0,
+    };
+    if !matches!(placed, SurfaceGeometry::Plane(_)) {
+        return Ok(fixed);
+    }
+    // Each stretch between points eight to a piece, as its middle and how
+    // far it climbs in `v`.
+    let mut stretches = Vec::new();
+    let (mut lo, mut hi) = (
+        Point2::new(f64::INFINITY, f64::INFINITY),
+        Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for segment in loops.iter().flat_map(|(segments, _)| segments) {
+        let mut last: Option<Point2> = None;
+        for k in 0..=8 {
+            let t = segment.t0 + (segment.t1 - segment.t0) * f64::from(k) / 8.0;
+            let (p, _) = segment.at(t, tol)?;
+            lo = Point2::new(lo.x.min(p.x), lo.y.min(p.y));
+            hi = Point2::new(hi.x.max(p.x), hi.y.max(p.y));
+            if let Some(q) = last.replace(p) {
+                stretches.push((
+                    Point2::new(f64::midpoint(p.x, q.x), f64::midpoint(p.y, q.y)),
+                    (p.y - q.y).abs(),
+                ));
+            }
+        }
+    }
+    let weight: f64 = stretches.iter().map(|(_, w)| w).sum();
+    if weight <= 0.0 || !weight.is_finite() {
+        return Ok(fixed);
+    }
+    let mean =
+        |f: &dyn Fn(Point2) -> f64| stretches.iter().map(|&(p, w)| f(p) * w).sum::<f64>() / weight;
+    let (u_mean, v_mean) = (mean(&|p| p.x), mean(&|p| p.y));
+    let spread = mean(&|p| (p.y - v_mean) * (p.y - v_mean));
+    if spread <= 0.0 || spread.is_nan() {
+        return Ok(fixed);
+    }
+    let mut slope = mean(&|p| (p.x - u_mean) * (p.y - v_mean)) / spread;
+    // Kept inside the box over its height, where the chart's size bounds
+    // the integrand (see [`ChartFace::outer_order`]).
+    for end in [lo.y, hi.y] {
+        let climb = end - v_mean;
+        if climb != 0.0 {
+            let (a, b) = ((lo.x - u_mean) / climb, (hi.x - u_mean) / climb);
+            slope = slope.clamp(a.min(b), a.max(b));
+        }
+    }
+    if !slope.is_finite() || slope == 0.0 {
+        return Ok(fixed);
+    }
+    let leaning = Base {
+        u_ref: u_mean,
+        slope,
+        v_ref: v_mean,
+    };
+    let swept = |base: &Base| -> f64 {
+        stretches
+            .iter()
+            .map(|&(p, w)| (p.x - base.at(p.y)).abs() * w)
+            .sum()
+    };
+    Ok(if swept(&leaning) < 0.5 * swept(&fixed) {
+        leaning
+    } else {
+        fixed
+    })
 }
 
 /// `bridges`, each a column straight up the chart from its start with its
@@ -2873,6 +2994,15 @@ struct Proxies {
 
 impl Proxies {
     fn at(&mut self, p: Point, n: Vector) -> Proxy {
+        if self.measure == Measure::Volume {
+            let e = p - self.reference;
+            self.reach = self.reach.max(e.dot(e));
+        }
+        self.row(p, n)
+    }
+
+    /// The [`PROXIES`] measures at one sample.
+    fn row(&self, p: Point, n: Vector) -> Proxy {
         let mut row = [0.0; PROXIES];
         let e = p - self.reference;
         let flux = e.dot(n) / self.size;
@@ -2881,14 +3011,14 @@ impl Proxies {
                 row[..5].copy_from_slice(&[n.magnitude(), n.x, n.y, n.z, flux]);
             }
             Measure::Volume => {
-                self.reach = self.reach.max(e.dot(e));
                 row[1..5].copy_from_slice(&[n.x, n.y, n.z, flux]);
-                let (q, nq) = ([e.x, e.y, e.z], [n.x, n.y, n.z]);
+                // The first and second moments' fields (see `mass`): the
+                // point's moment times the flux of the point.
+                let q = [e.x, e.y, e.z];
                 for i in 0..3 {
-                    let lift = q[i] * q[i] * nq[i] / self.size;
-                    row[5 + i] = lift;
+                    row[5 + i] = q[i] * flux;
                     for j in 0..3 {
-                        row[8 + 3 * i + j] = lift * q[j];
+                        row[8 + 3 * i + j] = q[i] * q[j] * flux;
                     }
                 }
             }
@@ -2911,10 +3041,17 @@ impl Proxies {
 /// ruling is the difference of two such points, its `n` that ruling
 /// crossed with the strip's sweep, so the ruling's rounding is all of the
 /// `n`'s that matters however narrow the strip.
+///
+/// An inner sample's weight is a share of its panel's length, whose ends
+/// are chart parameters stated to `eps` of their own size: a panel from
+/// `a` to `b` is `eps (|a| + |b|)` off at most, which a short panel far out
+/// in its chart, as from a start leaning along the face (see [`Base`]),
+/// feels as a share of itself, `weight`.
 #[derive(Clone, Copy, Default)]
 struct Slack {
     point: f64,
     normal: f64,
+    weight: f64,
 }
 
 impl Slack {
@@ -2936,6 +3073,7 @@ impl Proxies {
     /// reference.
     fn slack(&self, p: Point, n: Vector, slack: Slack) -> Proxy {
         let mut row = [0.0; PROXIES];
+        let values = self.row(p, n);
         let e = p - self.reference;
         let (dp, dn) = (slack.point, slack.normal);
         let flux = (e.magnitude() * dn + n.magnitude() * dp) / self.size;
@@ -2943,19 +3081,20 @@ impl Proxies {
             Measure::Area => row[..5].copy_from_slice(&[dn, dn, dn, dn, flux]),
             Measure::Volume => {
                 row[1..5].copy_from_slice(&[dn, dn, dn, flux]);
-                let (q, nq) = (
-                    [e.x.abs(), e.y.abs(), e.z.abs()],
-                    [n.x.abs(), n.y.abs(), n.z.abs()],
-                );
+                // `q_i (q . n)` moves by `|q_i|` times the flux's slack and
+                // by `|q . n| dp`; `q_i q_j (q . n)` likewise.
+                let q = [e.x.abs(), e.y.abs(), e.z.abs()];
+                let along = e.dot(n).abs() / self.size;
                 for i in 0..3 {
-                    row[5 + i] = (q[i] * q[i] * dn + 2.0 * q[i] * nq[i] * dp) / self.size;
+                    row[5 + i] = q[i] * flux + along * dp;
                     for j in 0..3 {
-                        row[8 + 3 * i + j] = (q[i] * q[i] * q[j] * dn
-                            + (2.0 * q[i] * q[j] + q[i] * q[i]) * nq[i] * dp)
-                            / self.size;
+                        row[8 + 3 * i + j] = q[i] * q[j] * flux + (q[i] + q[j]) * along * dp;
                     }
                 }
             }
+        }
+        for (x, value) in row.iter_mut().zip(values) {
+            *x += value.abs() * slack.weight;
         }
         row
     }
@@ -3707,6 +3846,7 @@ impl ChartFace {
             let off = Slack {
                 point: off_point + off_across * s,
                 normal: sweep.magnitude() * off_across,
+                weight: 0.0,
             };
             // The weight's sign is the area's (see [`Ribbon::lobes`]); the
             // product `n w`, which a volume takes, is the strip's own
@@ -3780,6 +3920,16 @@ impl ChartFace {
         b: f64,
         tol: Tolerances,
     ) -> OgeomResult<Option<usize>> {
+        // On a plane the integrands are polynomials in the chart, a cubic
+        // in the point times a constant `n dA` at most, and the inner
+        // integral from a line (see [`Base`]) is one of degree four: along
+        // a straight piece, one of degree four in `t` times a constant
+        // speed, which the three-point rule takes exactly.
+        if matches!(self.surface, SurfaceGeometry::Plane(_))
+            && matches!(segment.curve, PlanarCurve::Line(_))
+        {
+            return Ok(Some(ORDERS[0]));
+        }
         let cubic = match &segment.curve {
             PlanarCurve::Line(_) => true,
             PlanarCurve::BSpline(spline) => !spline.is_rational() && spline.knots().degree() <= 3,
@@ -3811,6 +3961,9 @@ impl ChartFace {
         if size == 0.0 {
             return Ok(Some(ORDERS[0]));
         }
+        // A start leaning across the chart (see [`Base`]) moves with `v`
+        // along `u`.
+        let wv = wv + self.base.slope.abs() * wu;
         let reach = |c: Vector2| c.x.abs() * wu + c.y.abs() * wv;
         let (r1, r2, r3) = (reach(a1), reach(a2), reach(a3));
         let mut best = [f64::INFINITY; ORDERS.len()];
@@ -3841,12 +3994,12 @@ impl ChartFace {
             .map(|(&n, _)| n))
     }
 
-    /// Where the inner integral from `u_ref` to `at`, a point in the
-    /// surface's domain, is cut, in order: into panels no wider than a
-    /// quarter turn, each halved `level` times, and at the surface's knot
-    /// lines. Empty where the integral is empty.
+    /// Where the inner integral from its start (see [`Base`]) to `at`, a
+    /// point in the surface's domain, is cut, in order: into panels no
+    /// wider than a quarter turn, each halved `level` times, and at the
+    /// surface's knot lines. Empty where the integral is empty.
     fn inner_cuts(&self, at: Point2, level: u32) -> OgeomResult<Vec<f64>> {
-        let (ua, ub) = (self.u_ref, at.x);
+        let (ua, ub) = (self.base.at(at.y), at.x);
         if ua == ub {
             return Ok(Vec::new());
         }
@@ -3868,7 +4021,7 @@ impl ChartFace {
         Ok(cuts)
     }
 
-    /// The inner integral from `u_ref` to the boundary point `at`, along
+    /// The inner integral from its start to the boundary point `at`, along
     /// `u` at its `v`, on the panels [`ChartFace::inner_cuts`] cuts it
     /// into. Each sample is handed to `sink` with its weights under the
     /// ten-point Gauss rule (zero at a node the Kronrod rule adds) and,
@@ -3906,6 +4059,7 @@ impl ChartFace {
                     0.0
                 },
                 normal: 0.0,
+                weight: 0.0,
             };
             Ok((p, du.cross(dv) * self.sign, off))
         };
@@ -3920,6 +4074,16 @@ impl ChartFace {
             Ok(())
         };
         let mut found = [(Point::ORIGIN, Vector::ZERO, Slack::default()); 10];
+        // The share of the whole integral its two ends may put it off by.
+        // Every cut between them is shared by the panels either side, so
+        // its rounding goes from one to the other.
+        let (first, last) = (cuts[0], cuts[cuts.len() - 1]);
+        let weight = if rounding {
+            f64::EPSILON * (first.abs() + last.abs()) / (last - first).abs()
+        } else {
+            0.0
+        };
+        let weighed = |off: Slack| Slack { weight, ..off };
         for pair in cuts.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let rule = gauss_kronrod_21_rule(a, b);
@@ -3954,19 +4118,23 @@ impl ChartFace {
                     let rule = gauss_kronrod_21_rule(from, to);
                     for &(u, wk, wg) in &rule[..10] {
                         let (p, n, off) = point(u)?;
-                        sink(p, n, wg, wk, off);
+                        sink(p, n, wg, wk, weighed(off));
                     }
                     if kronrod {
-                        rest(&rule, sink)?;
+                        rest(&rule, &mut |p, n, wg, wk, off| {
+                            sink(p, n, wg, wk, weighed(off));
+                        })?;
                     }
                 }
                 continue;
             }
             for (&(_, wk, wg), &(p, n, off)) in rule[..10].iter().zip(&found) {
-                sink(p, n, wg, wk, off);
+                sink(p, n, wg, wk, weighed(off));
             }
             if kronrod {
-                rest(&rule, sink)?;
+                rest(&rule, &mut |p, n, wg, wk, off| {
+                    sink(p, n, wg, wk, weighed(off));
+                })?;
             }
         }
         Ok(())
