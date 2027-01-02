@@ -101,9 +101,10 @@ pub(crate) fn wires_outer_first(
     let mut wires = model.children_of(face)?;
     match ogeom_algo::hole_wires(model, face, tol) {
         Ok(Some(holes)) => wires.sort_by_key(|w| holes.iter().any(|h| h.is_same(w))),
-        // An area the integration does not settle tells nothing apart.
-        Ok(None) | Err(ogeom_core::OgeomError::NotDone(_)) => {}
-        Err(e) => return Err(e),
+        Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
+        // An area the integration does not settle, or a pcurve it cannot
+        // read, tells nothing apart.
+        Ok(None) | Err(_) => {}
     }
     Ok(wires)
 }
