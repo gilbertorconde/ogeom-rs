@@ -236,6 +236,12 @@ impl SpanBoxes {
         bounds
     }
 
+    /// How far a point the patch evaluates to may stand from the exact
+    /// point of the patch at the same parameters, by rounding.
+    pub(super) const fn slack(&self) -> f64 {
+        self.slack
+    }
+
     /// Whether every point `spline` evaluates to over its domain lies
     /// farther than `distance` from `target`, as the control points of its
     /// pieces prove; `false` where they do not. `spline` is the patch this

@@ -2022,6 +2022,21 @@ pub(crate) fn clear_of(surface: &SurfaceGeometry, p: Point) -> Option<f64> {
     })
 }
 
+/// How far `p` stands from `surface` at most, proven: [`clear_of`] for an
+/// elementary surface, with the rounding [`off_by_more`] allows for
+/// reading it; for a B-spline patch, as [`ogeom_geom::SurfaceSeeds::distance_bound`]
+/// reads it. `None` for any other surface, a trimmed one included: its
+/// basis holds more points than it does.
+pub(crate) fn off_by_at_most(surface: &SurfaceGeometry, p: Point, tol: Tolerances) -> Option<f64> {
+    match surface {
+        SurfaceGeometry::BSpline(_) => {
+            ogeom_geom::SurfaceSeeds::spans_of(surface)?.distance_bound(surface, p, tol)
+        }
+        _ => clear_of(surface, p)
+            .map(|off| off + 1e-14 * (1.0 + largest(p) + origin_of(surface).map_or(0.0, largest))),
+    }
+}
+
 /// The origin of an elementary surface's frame; `None` for any other.
 fn origin_of(surface: &SurfaceGeometry) -> Option<Point> {
     let frame = match surface {

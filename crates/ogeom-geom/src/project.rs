@@ -641,6 +641,38 @@ impl SurfaceSeeds {
         }
     }
 
+    /// How far `target` stands from a B-spline patch at most, proven: its
+    /// distance from the point the patch evaluates to at the foot
+    /// [`SurfaceSeeds::project`] finds, held to the domain, and how far
+    /// rounding may set that point off the patch (the slack
+    /// [`SurfaceSeeds::farther_than`] reads the span boxes with). `None`
+    /// for a surface without span boxes, or where the patch does not
+    /// evaluate there. `surface` is the one these seeds were built over:
+    /// against another patch the slack is not that patch's, and the bound
+    /// does not hold.
+    #[must_use]
+    pub fn distance_bound(
+        &self,
+        surface: &SurfaceGeometry,
+        target: Point,
+        tol: Tolerances,
+    ) -> Option<f64> {
+        let (Some(spans), SurfaceGeometry::BSpline(_)) = (&self.spans, surface) else {
+            return None;
+        };
+        let foot = spans.project(surface, target, tol).ok()?;
+        // Held to the domain, the point is one of the patch's wherever the
+        // search stopped.
+        let ((ua, ub), (va, vb)) = surface.domain();
+        let (u, v) = (
+            foot.parameters.0.clamp(ua, ub),
+            foot.parameters.1.clamp(va, vb),
+        );
+        let at = surface.point_at(u, v, tol).ok()?;
+        let off = target.distance(at) + spans.slack();
+        off.is_finite().then_some(off)
+    }
+
     /// Project `target`, seeded from the stored structure, bit-identical to
     /// [`project_on_surface`] at the same sample count.
     ///
@@ -1190,6 +1222,43 @@ mod tests {
             assert!(
                 !spans.farther_than_halving(&surface, target, 1.1 * off, 256, T),
                 "{off} off at {origin:?}"
+            );
+        }
+    }
+
+    /// The turned flat patch above and a point set off its middle along
+    /// the plane's normal, which stands exactly that far from the patch:
+    /// the bound read off the patch is never nearer than that, and near
+    /// the origin no farther than that and a hundredth of a micron; a million
+    /// off on every axis the rounding the patch is read with bounds it
+    /// only to a millimetre.
+    #[test]
+    fn a_point_off_a_turned_flat_patch_is_within_its_offset_and_the_rounding() {
+        let n = ogeom_math::Vector::new(1.0, 2.0, 3.0)
+            .normalized(T)
+            .unwrap();
+        let e1 = ogeom_math::Vector::new(2.0, -1.0, 0.0)
+            .normalized(T)
+            .unwrap();
+        let e2 = n.cross(e1);
+        for (origin, off, beyond) in [
+            (Point::new(0.3, -0.2, 0.1), 1e-6, 1e-8),
+            (Point::new(0.3, -0.2, 0.1), 1e-3, 1e-8),
+            (Point::new(1e6, 1e6, 1e6), 1e-6, 1e-2),
+        ] {
+            let surface = patch((3, 3), None, (5, 5), |s, t| {
+                let (a, b) = (s + 0.05 * (7.0 * t).sin(), t + 0.05 * (5.0 * s).cos());
+                (origin + e1 * a + e2 * b, 1.0 + 0.3 * s * t)
+            });
+            let foot = surface.point_at(0.5, 0.5, T).unwrap();
+            let target = foot + n * off;
+            let within = SurfaceSeeds::spans_of(&surface)
+                .unwrap()
+                .distance_bound(&surface, target, T)
+                .unwrap();
+            assert!(
+                within >= off && within <= off + beyond,
+                "{off} off at {origin:?}: within {within:e}"
             );
         }
     }

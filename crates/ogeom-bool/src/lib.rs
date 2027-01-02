@@ -238,6 +238,90 @@ fn param_snap(surface: &SurfaceGeometry, tol: Tolerances) -> f64 {
     }
 }
 
+/// What two confusions span at least in `surface`'s chart, held to no more
+/// than [`param_snap`]: two confusions over the most the chart stretches a
+/// length. Two nodes nearer than that in the chart stand within two
+/// confusions in space, so welding them joins nothing further apart. Two
+/// that stand within two confusions in space may lie further apart in the
+/// chart than this, where it stretches a length less; the strand ends' own
+/// reaches weld those. On a plane the chart is lengths. A
+/// cylinder's, a sphere's and a torus's charts stretch no chart length by
+/// more than their radii (the greatest of the radius and one on a
+/// cylinder, the major and minor radii together on a torus): each metric
+/// is diagonal, each factor at most that. A B-spline patch's by no more
+/// than [`spline_stretch`]. Any other surface keeps [`param_snap`].
+fn stated_snap(surface: &SurfaceGeometry, tol: Tolerances) -> f64 {
+    let two = tol.confusion() * 2.0;
+    let stretch = match surface {
+        SurfaceGeometry::Plane(_) => return two,
+        SurfaceGeometry::Cylinder(s) => s.cylinder().radius().abs().max(1.0),
+        SurfaceGeometry::Sphere(s) => s.sphere().radius().abs(),
+        SurfaceGeometry::Torus(s) => {
+            let t = s.torus();
+            t.major_radius().abs() + t.minor_radius().abs()
+        }
+        SurfaceGeometry::BSpline(s) => match spline_stretch(s) {
+            Some(stretch) => stretch,
+            None => return param_snap(surface, tol),
+        },
+        _ => return param_snap(surface, tol),
+    };
+    if stretch > 0.0 && stretch.is_finite() {
+        (two / stretch).min(param_snap(surface, tol))
+    } else {
+        param_snap(surface, tol)
+    }
+}
+
+/// The most a polynomial B-spline patch stretches a chart length, or one
+/// whose control points all carry one weight: `sqrt(Bu^2 + Bv^2)`, each
+/// `B` the largest control point of the derivative's net along that
+/// direction, `p (P[i+1] - P[i]) / (t[i+p+1] - t[i+1])`, which the
+/// derivative blends with factors summing to one. `None` for a rational
+/// patch with weights apart.
+fn spline_stretch(spline: &ogeom_geom::BSplineSurface) -> Option<f64> {
+    let net = spline.grid().points();
+    let weight = net.first()?.weight;
+    if net.iter().any(|w| w.weight != weight) || weight <= 0.0 {
+        return None;
+    }
+    let (rows, cols) = (spline.grid().u_count(), spline.grid().v_count());
+    // Every point carries one weight, so distances between scaled points
+    // are that weight times those between the points.
+    let at = |i: usize, j: usize| net[i * cols + j].scaled;
+    let along = |knots: &[f64], degree: usize, count: usize, step: &dyn Fn(usize) -> f64| {
+        #[allow(clippy::cast_precision_loss, reason = "a degree")]
+        let p = degree as f64;
+        (0..count.saturating_sub(1))
+            .filter_map(|i| {
+                let span = knots.get(i + degree + 1)? - knots.get(i + 1)?;
+                (span > 0.0).then(|| p * step(i) / weight / span)
+            })
+            .fold(0.0_f64, f64::max)
+    };
+    let u = along(
+        spline.u_knots().knots(),
+        spline.u_knots().degree(),
+        rows,
+        &|i| {
+            (0..cols)
+                .map(|j| at(i + 1, j).distance(at(i, j)))
+                .fold(0.0, f64::max)
+        },
+    );
+    let v = along(
+        spline.v_knots().knots(),
+        spline.v_knots().degree(),
+        cols,
+        &|j| {
+            (0..rows)
+                .map(|i| at(i, j + 1).distance(at(i, j)))
+                .fold(0.0, f64::max)
+        },
+    );
+    Some(u.hypot(v))
+}
+
 /// The widest chart gap a seam column's end may stand from the face's
 /// other edges and still meet them within their radii in space.
 const SEAM_HAIR: f64 = 1e-3;
