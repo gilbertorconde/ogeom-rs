@@ -11,6 +11,7 @@ mod extend_face;
 mod frames;
 mod history_properties;
 mod leaning_planes;
+mod mass_edge_gaps;
 mod medial;
 mod medial_graph;
 mod multiface_sweep;

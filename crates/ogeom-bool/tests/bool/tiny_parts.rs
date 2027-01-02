@@ -228,7 +228,8 @@ fn a_tiny_ball_against_a_large_one_beside_it_is_its_closed_form_or_refused() {
     // its nearest point d along x. The common is the small ball's cap of
     // height r / 2 beyond the plane with the large ball's cap of height
     // r / 2 - d before it; the cut, the small ball less the common, swaps
-    // the small ball's cap for the large one's on its skin.
+    // the small ball's cap for the large one's on its skin; the fuse, both
+    // balls less the common once, loses both caps from its skin.
     let cap = |h: f64, p: f64| PI * h * h * (3.0 * p - h) / 3.0;
     for (big, r) in [
         (1.0_f64, 1e-3_f64),
@@ -238,13 +239,16 @@ fn a_tiny_ball_against_a_large_one_beside_it_is_its_closed_form_or_refused() {
         (10.0, 1e-3),
         (10.0, 5e-4),
         (10.0, 2e-4),
+        (10.0, 1e-4),
         (100.0, 2e-4),
+        (100.0, 1e-4),
     ] {
         let x = 3.0 * r * r / (4.0 * big * big);
         let d = r / 2.0 - big * x / (1.0 + (1.0 - x).sqrt());
         let (h, k) = (r / 2.0, big * x / (1.0 + (1.0 - x).sqrt()));
         let common = cap(h, r) + cap(k, big);
         let ball = 4.0 / 3.0 * PI * r.powi(3);
+        let large_ball = 4.0 / 3.0 * PI * big.powi(3);
         let (small_cap, large_cap) = (TAU * r * h, TAU * big * k);
         let cases = [
             ("common", common, small_cap + large_cap),
@@ -252,6 +256,11 @@ fn a_tiny_ball_against_a_large_one_beside_it_is_its_closed_form_or_refused() {
                 "cut",
                 ball - common,
                 2.0 * TAU * r * r - small_cap + large_cap,
+            ),
+            (
+                "fuse",
+                ball + large_ball - common,
+                2.0 * TAU * (r * r + big * big) - small_cap - large_cap,
             ),
         ];
         for (name, volume, area) in cases {
@@ -266,6 +275,7 @@ fn a_tiny_ball_against_a_large_one_beside_it_is_its_closed_form_or_refused() {
                 .shape;
             let built = match name {
                 "common" => ogeom_bool::common(&mut model, &a, &b, T),
+                "fuse" => ogeom_bool::fuse(&mut model, &a, &b, T),
                 _ => ogeom_bool::cut(&mut model, &a, &b, T),
             };
             let case = format!("{name} of a ball of radius {r} with one of radius {big}");

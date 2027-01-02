@@ -1,0 +1,3 @@
+- **Fixed: the fuse of a tiny ball with a large one measured on its mesh (#2105).**
+  - `volume_properties` of the fuse of a ball of radius 1e-3 with a ball of radius 1 overlapping it returned 3.815 at a deflection of 0.1, where 4.189 is right. Every face was integrated, but a face with a station at a ball's pole, where the surface has no normal, was not read at all, so no face settled which way the shell faces, and the probe along the solid's scale could not settle the small ball's face.
+  - A station where the surface has no normal is now passed over, and the face is read at its other stations. That fuse, and the fuses of a ball of radius 1e-4 with balls of radius 1, 10 and 100, are integrated at deflection 0 to their closed forms.

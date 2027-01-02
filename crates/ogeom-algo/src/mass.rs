@@ -15,7 +15,12 @@
 //! Green's theorem. Either way the result
 //! reports a deflection of zero: exact to rounding where the pcurves are
 //! the edges' own curves on the surface, and within what the edges'
-//! stated tolerances allow where a pcurve was fitted to its edge.
+//! stated tolerances allow where a pcurve was fitted to its edge. How far
+//! each pcurve stands off its edge's curve is bounded over its whole
+//! length, not read at a few points of it, and a face whose pcurve may
+//! stand off further than that allows, widest and on average, is measured
+//! on its mesh, unless the curve has a closed form to close the strip
+//! between them against.
 //!
 //! A face's placement may scale: it is integrated on its surface placed
 //! rigidly, and each sample is carried out by the scale.
@@ -78,7 +83,20 @@ pub struct MassProperties {
     /// curves on the surface. A pcurve fitted to its edge stands off it by
     /// up to the edge's stated tolerance, and the region it bounds by as
     /// much, so the result then holds to what the edges' tolerances allow:
-    /// the boundary's length times the tolerance, for an area.
+    /// the boundary's length times the tolerance, for an area, or times a
+    /// hundred confusion distances where an edge states less. A pcurve
+    /// standing further off over a short stretch moves the region by no
+    /// more than the strip between it and the curve, and is taken as it
+    /// stands where that strip averages within the same width over their
+    /// lengths. A face whose pcurve may stand off its edge's curve further
+    /// than that, widest and on average, is measured on its mesh, and the
+    /// result carries the chord, unless the curve has a closed form (a
+    /// line, a conic), the pcurve stands within ten thousand confusion
+    /// distances of it, and the strip between the two is integrated with
+    /// the face. How far a pcurve stands off is bounded over its whole
+    /// length, not read at a few points of it; the curve is read only
+    /// beside the pcurve, since the two may each end anywhere within their
+    /// vertex's tolerance.
     ///
     /// To rounding means to 1e-12 of each face's own measure, or to the
     /// rounding of its samples where that is larger. A sample is a point
@@ -1587,16 +1605,19 @@ fn integrable_face(
     face: &Shape,
     tol: Tolerances,
 ) -> OgeomResult<Option<Vec<ExactFace>>> {
-    // A chart rectangle or disc takes its region from the pcurves alone,
-    // so a face with a pcurve standing wide of its edge's curve goes round
-    // its chart loops, which close the strip between them.
-    if !crate::mass_chart::runs_wide_of_an_edge(model, face, tol)?
-        && let Some(found) = exact_face(model, face, tol)?
-    {
-        return Ok(Some(found));
-    }
-    Ok(crate::mass_chart::chart_face(model, face, tol)
-        .map(|chart| vec![ExactFace::Chart(Box::new(chart))]))
+    crate::mass_chart::remembering_fits(|| {
+        // A chart rectangle or disc takes its region from the pcurves
+        // alone, so a face with a pcurve that may stand off its edge's
+        // curve goes round its chart loops, which close the strip between
+        // them or leave the face to the mesh.
+        if !crate::mass_chart::runs_wide_of_an_edge(model, face, tol)?
+            && let Some(found) = exact_face(model, face, tol)?
+        {
+            return Ok(Some(found));
+        }
+        Ok(crate::mass_chart::chart_face(model, face, tol)
+            .map(|chart| vec![ExactFace::Chart(Box::new(chart))]))
+    })
 }
 
 /// The exact-integrable regions of one face, or `None` where there are
@@ -1775,9 +1796,11 @@ type PlacedCurves = ogeom_core::FastMap<Occurrence, (ogeom_geom::Curve, (f64, f6
 /// however its faces are turned, and is reported as disagreeing.
 ///
 /// The comparison ties faces into sets, and says nothing about one set
-/// against another: a face the walks cannot be read on (a station at a
-/// cone's apex, where the surface has no normal, a trim that is no closed
-/// loop) is a set of its own, and so is each closed shell. A face with a
+/// against another: a face the walks cannot be read on (a trim that is no
+/// closed loop, a station whose material lies along its edge) is a set of
+/// its own, and so is each closed shell. A station where the surface has
+/// no normal (a ball's pole, a cone's apex) says nothing either way, and
+/// the face is read at its other stations. A face with a
 /// wire winding its chart that its loops cannot read (see
 /// [`FaceWalk::Wound`]) is reported as disagreeing. Turning a whole
 /// set over turns its share of the volume over without any edge noticing,
@@ -2045,8 +2068,14 @@ fn face_walks(
             let at = crate::mass_chart::into_domain(&placed, at);
             let (du, dv) = placed.d1_at(at.x, at.y, tol)?;
             let raw = du.cross(dv);
+            // A station where the surface has no normal (a ball's pole, a
+            // cone's apex) says nothing either way, and is passed over:
+            // the face's other stations still read, each on its own.
+            if raw.magnitude() <= tol.angular() {
+                continue;
+            }
             let inward = du * toward.x + dv * toward.y;
-            if raw.magnitude() <= tol.angular() || inward.magnitude() <= tol.angular() {
+            if inward.magnitude() <= tol.angular() {
                 return Ok(FaceWalk::Unread);
             }
             let out = raw / raw.magnitude() * flag;
@@ -2216,7 +2245,7 @@ fn face_walks(
             let (du, dv) = placed.d1_at(at.x, at.y, tol)?;
             let raw = du.cross(dv);
             if raw.magnitude() <= tol.angular() {
-                return Ok(FaceWalk::Unread);
+                continue;
             }
             let out = raw / raw.magnitude() * flag;
             // Which way the material lies from this point of the
