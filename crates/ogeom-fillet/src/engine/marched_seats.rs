@@ -477,7 +477,7 @@ mod tests {
             .map(|f| {
                 let d = PointDistance::of(model, &f, T)
                     .unwrap()
-                    .nearest(at, T)
+                    .nearest(model, at, T)
                     .unwrap()
                     .0;
                 (d, f)

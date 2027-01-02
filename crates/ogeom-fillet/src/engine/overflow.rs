@@ -1633,7 +1633,7 @@ fn run_reach(model: &Model, foot: Foot, size: Size, tol: Tolerances) -> OgeomRes
             let touch = reach.floor_touch(run.seats[k + 1]);
             let measure =
                 ogeom_algo::PointDistance::of(model, &reach.curved.edges[edge].shape, tol)?;
-            if measure.nearest(touch, tol)?.0 > eps * 10.0 {
+            if measure.nearest(model, touch, tol)?.0 > eps * 10.0 {
                 return Ok(None);
             }
         }
@@ -1988,7 +1988,7 @@ fn clear(model: &Model, reach: &Reach, tol: Tolerances) -> OgeomResult<bool> {
         }
         let measure = ogeom_algo::PointDistance::of(model, &face.shape, tol)?;
         for (_, centre, half) in near {
-            let (d, _) = measure.nearest(*centre, tol)?;
+            let (d, _) = measure.nearest(model, *centre, tol)?;
             if d < reach.radius + half {
                 return Ok(false);
             }

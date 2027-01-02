@@ -2317,6 +2317,13 @@ impl Surface for TrimmedSurface {
         self.basis.d2_at(u, v, tol)
     }
 
+    // The basis's chart, so the basis's normal and its own reading of a
+    // collapse: a small sphere restricted has normals as the sphere does.
+    fn normal_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<Direction> {
+        let (u, v) = self.normalize_parameters(u, v, tol)?;
+        self.basis.normal_at(u, v, tol)
+    }
+
     fn kind(&self) -> SurfaceKind {
         SurfaceKind::Trimmed
     }
@@ -2388,6 +2395,11 @@ impl Surface for SurfaceGeometry {
 
     fn jet_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<crate::SurfaceJet> {
         dispatch!(self, s => s.jet_at(u, v, tol))
+    }
+
+    // Dispatched so a trimmed surface reads a collapse as its basis does.
+    fn normal_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<Direction> {
+        dispatch!(self, s => s.normal_at(u, v, tol))
     }
 
     fn kind(&self) -> SurfaceKind {
@@ -3355,6 +3367,33 @@ mod tests {
             }
         }
         assert!(trimmed.point_at(0.1, 0.5, T).is_err());
+    }
+
+    /// A ball 3e-4 across restricted to part of its chart has its normal
+    /// where the ball does, pointing away from the centre, and none at a
+    /// pole: its tangents' cross product, some 1e-8, is read as the
+    /// sphere reads it, not held to the confusion distance as a patch's.
+    #[test]
+    fn a_small_sphere_trimmed_has_the_sphere_s_normals() {
+        use core::f64::consts::FRAC_PI_2;
+        let r = 1.5e-4;
+        let basis: SurfaceGeometry =
+            SphereSurface::new(Sphere::new(Frame::WORLD, r, T).unwrap()).into();
+        let trimmed =
+            TrimmedSurface::new(basis.clone(), (0.1, 6.0), (-FRAC_PI_2, FRAC_PI_2), T).unwrap();
+        for (u, v) in [(0.675, 0.694), (3.0, -1.2), (5.9, 1.5)] {
+            let out = basis.point_at(u, v, T).unwrap() - Point::ORIGIN;
+            let want = out * (1.0 / out.magnitude());
+            for s in [&basis, &trimmed.clone().into()] {
+                let n = s.normal_at(u, v, T).unwrap().vector();
+                assert!(
+                    (n - want).magnitude() <= 1e-12,
+                    "{:?} at ({u}, {v})",
+                    s.kind()
+                );
+            }
+        }
+        assert!(trimmed.normal_at(1.0, FRAC_PI_2, T).is_err());
     }
 
     #[test]

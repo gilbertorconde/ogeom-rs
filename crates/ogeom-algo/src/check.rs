@@ -2674,6 +2674,7 @@ fn crossings_among(
             return Ok(Settled::Cleared);
         }
         let reach = crate::proximity::distance_between_prepared(
+            model,
             &prepared[i].1,
             &prepared[j].1,
             ogeom_intersect::ExtremaOptions::default(),

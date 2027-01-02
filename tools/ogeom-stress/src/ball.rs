@@ -88,7 +88,7 @@ pub(crate) fn rolling_ball(
             let p = w.from + (w.to - w.from) * t;
             let clear = measures.iter().enumerate().all(|(i, m)| {
                 w.faces.contains(&i)
-                    || m.nearest(p, T)
+                    || m.nearest(model, p, T)
                         .is_ok_and(|(d, _)| d > w.reach + farthest + 1e-3)
             });
             if !clear {

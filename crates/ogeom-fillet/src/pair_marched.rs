@@ -2470,9 +2470,10 @@ fn face_inside_run(
         stations: &params,
         section: &section,
     };
-    let search = |_: &Model, _: &Shape, measure: &ogeom_algo::PointDistance, _: Option<Point>| {
-        lunes.face_inside(measure, tol)
-    };
+    let search = |model: &Model,
+                  _: &Shape,
+                  measure: &ogeom_algo::PointDistance,
+                  _: Option<Point>| { lunes.face_inside(model, measure, tol) };
     let rolling = crate::between::Rolling {
         radius,
         stations,

@@ -1,17 +1,14 @@
 //! Distances to a shape's own geometry.
 
-use std::sync::OnceLock;
-
 use ogeom_core::{OgeomError, OgeomResult, Tolerances, parallel};
 use ogeom_geom::Surface as _;
-use ogeom_math::{Aabb, Point, Point2, Vector};
-use ogeom_mesh::{Deflection, face_boundary_in_chart_met};
+use ogeom_math::{Aabb, Point, Vector};
 use ogeom_topo::{Model, Orientation, SameKey, Shape, ShapeType, explore_unique};
 
 use super::{Closest, DistanceOptions, ShapeFeature, signed, unit, unit_or_zero};
 use crate::classify::{Containment, SolidBoundary, segment_distance};
 use crate::measure::{curve_bounds, project_on_curve, project_on_surface};
-use crate::proximity::{Element, PointDistance, RING_ANGULAR, Trim, ring_chord, trim_side};
+use crate::proximity::{Element, Placed, PointDistance, Trim, ring_chord, trim_side};
 
 /// The signed distance from each point to `shape`'s faces, edges and
 /// vertices, measured on their own surfaces, curves and points, with the
@@ -23,10 +20,17 @@ use crate::proximity::{Element, PointDistance, RING_ANGULAR, Trim, ring_chord, t
 /// face. A foot within the trimming rings' polylining band of the face's
 /// boundary is placed again against rings drawn a hundred times finer, and
 /// again, down to the confusion distance, for as long as it is nearer than
-/// every other candidate and the band cannot tell; one still in the band
-/// where the rings can be drawn no finer is left to the edges and vertices
-/// round it, as [`PointDistance::nearest`] leaves it. Equally near
-/// candidates go to the vertex before the edge before the face, and among
+/// every other candidate and the band cannot tell, as
+/// [`PointDistance::nearest`] places it. One left on an edge, or in the
+/// band where the rings can be drawn no finer, is left to the edges and
+/// vertices round it where their answer is within that band's reach of it
+/// (the truth is no nearer than the foot and no farther than their
+/// answer), and refused where it is not. A foot where the surface has no
+/// normal is a point of the edges and vertices there. One the trim places
+/// inside the face and nearer than every other candidate by more than six
+/// confusion distances in the face's frame is refused, as the surface's
+/// normal would be read there; so is one left in the finest band and
+/// nearer by more than its reach. Equally near candidates go to the vertex before the edge before the face, and among
 /// those to the first the shape holds. A point that is not finite, or with
 /// a facing limit a normal that has no direction, answers `None`. See the
 /// [module](super) for how the sign is read.
@@ -40,7 +44,9 @@ use crate::proximity::{Element, PointDistance, RING_ANGULAR, Trim, ring_chord, t
 ///
 /// As [`to_mesh`](super::to_mesh) for the options and normals; as
 /// [`PointDistance::of`] for the shape, and as the projections and
-/// [`SolidBoundary::holds`] report.
+/// [`SolidBoundary::holds`] report;
+/// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) where a foot
+/// is refused, as above.
 pub fn to_shape(
     model: &Model,
     shape: &Shape,
@@ -54,9 +60,6 @@ pub fn to_shape(
     target.closest_many(model, points, normals, options, tol)
 }
 
-/// A face's trimming rings in its chart.
-type Rings = Vec<Vec<Point2>>;
-
 /// A shape's elements gathered once, with what each point asks of them.
 #[doc(hidden)]
 pub struct Target {
@@ -66,11 +69,6 @@ pub struct Target {
     /// For an edge or a vertex, the faces of the shape that hold it, by
     /// element index; empty for a face.
     faces_of: Vec<Vec<usize>>,
-    /// For a face, its rings drawn at each of `chords`, as first needed;
-    /// `None` inside where they cannot be drawn within the chord.
-    finer: Vec<Vec<OnceLock<Option<Rings>>>>,
-    /// The chords rings are drawn again at, finest last.
-    chords: Vec<f64>,
     /// The shape's boundary prepared for classifying, where it is closed
     /// and the distances are signed.
     solid: Option<SolidBoundary>,
@@ -120,19 +118,10 @@ impl Target {
             bounds.push(bound.expanded(reach));
         }
         let mut faces_of = vec![Vec::new(); list.len()];
-        let mut finer = Vec::with_capacity(list.len());
-        let mut chords = Vec::new();
-        let mut chord = ring_chord(tol);
-        while chord > tol.confusion() {
-            chord = (chord / 100.0).max(tol.confusion());
-            chords.push(chord);
-        }
         for (i, element) in list.iter().enumerate() {
             let Element::Face(face, _) = element else {
-                finer.push(Vec::new());
                 continue;
             };
-            finer.push(chords.iter().map(|_| OnceLock::new()).collect());
             for kind in [ShapeType::Edge, ShapeType::Vertex] {
                 for held in explore_unique(model, face, kind)? {
                     if let Some(&at) = places.get(&SameKey(held)) {
@@ -159,8 +148,6 @@ impl Target {
             elements,
             bounds,
             faces_of,
-            finer,
-            chords,
             solid,
         })
     }
@@ -325,6 +312,7 @@ impl Target {
         };
         let sum = |normals: Vec<Vector>| normals.into_iter().fold(Vector::ZERO, |a, n| a + n);
         let mut banded: Vec<Found> = Vec::new();
+        let mut collapsed: Vec<(f64, Point, usize)> = Vec::new();
         for (gap, i) in order {
             if best.is_some_and(|held| gap > held.distance) {
                 break;
@@ -366,8 +354,12 @@ impl Target {
                         continue;
                     }
                     // A foot where the surface has no normal (a pole, an
-                    // apex) is a point of the edges and vertices there.
+                    // apex) is a point of the edges and vertices there,
+                    // which is checked once the rest are read.
                     let Some(normal) = self.normal(i, foot.parameters, tol) else {
+                        if faces.is_none() {
+                            collapsed.push((foot.distance, foot.point, i));
+                        }
                         continue;
                     };
                     if !faces.is_none_or(|faces| faces(normal)) {
@@ -392,14 +384,62 @@ impl Target {
                 .total_cmp(&b.distance)
                 .then(a.element.cmp(&b.element))
         });
+        // Each foot left unplaced, with the reach in space of the band it
+        // is left in.
+        let mut left: Vec<(f64, f64)> = Vec::new();
         for found in banded {
             if !better(&best, found.distance, found.element) {
                 break;
             }
-            if self.inside_finer(model, found.element, found.point, tol)? {
-                best = Some(found);
-                break;
+            let Element::Face(shape, prepared) = &list[found.element] else {
+                continue;
+            };
+            match prepared.place(model, shape, found.point, tol)? {
+                Placed::Inside => {
+                    best = Some(found);
+                    break;
+                }
+                Placed::Outside => {}
+                // Within the finest band's reach of an edge or a vertex,
+                // whose own candidate is then no farther than that.
+                Placed::OnEdge(..) => {
+                    let reach = prepared.reach(model, shape, tol.confusion(), tol)?;
+                    left.push((found.distance, reach));
+                }
+                Placed::Left(reach) => left.push((found.distance, reach)),
             }
+        }
+        for (d, q, i) in collapsed {
+            let Element::Face(shape, prepared) = &list[i] else {
+                continue;
+            };
+            let held = best.map_or(max, |b| b.distance);
+            let fine = prepared.unplaced(tol);
+            if held - d <= fine {
+                continue;
+            }
+            let reach = match trim_side(prepared, None, ring_chord(tol), q, tol)? {
+                Trim::Outside => continue,
+                Trim::Inside => fine,
+                Trim::Band => match prepared.place(model, shape, q, tol)? {
+                    Placed::Outside => continue,
+                    Placed::Inside => fine,
+                    Placed::OnEdge(..) => prepared.reach(model, shape, tol.confusion(), tol)?,
+                    Placed::Left(reach) => reach,
+                },
+            };
+            left.push((d, reach));
+        }
+        // The truth is no nearer than a foot left unplaced and no farther
+        // than the answer.
+        let held = best.map_or(max, |b| b.distance);
+        if let Some(&(d, reach)) = left.iter().find(|&&(d, reach)| held - d > reach) {
+            return Err(ogeom_core::ogeom_err!(
+                NotDone,
+                "a face's nearest point at {d} cannot be placed against its trim or read \
+                 a normal at, and the nearest otherwise is {held}, farther than the \
+                 reach of {reach} it is left within"
+            ));
         }
         Ok(best)
     }
@@ -419,55 +459,5 @@ impl Target {
                 !holding.is_empty() && holding.iter().all(|&face| among(face))
             }
         }
-    }
-
-    /// Whether a foot the coarse rings put in their band is inside its
-    /// face, placed against rings drawn finer until it leaves the band;
-    /// `false` where it is outside, or still in the band where the rings
-    /// can be drawn no finer.
-    fn inside_finer(
-        &self,
-        model: &Model,
-        face: usize,
-        q: Point,
-        tol: Tolerances,
-    ) -> OgeomResult<bool> {
-        let Element::Face(shape, prepared) = &self.elements.elements()[face] else {
-            return Ok(false);
-        };
-        for (level, &chord) in self.chords.iter().enumerate() {
-            let rings = self.finer[face][level].get_or_init(|| {
-                // A curve's segments at a chord grow as the chord's inverse
-                // square root, and so does the cap: the coarse rings' cap
-                // scaled by as much.
-                let coarse = Deflection::default().max_segments;
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    clippy::cast_precision_loss
-                )]
-                let cap = (coarse as f64 * (ring_chord(tol) / chord).sqrt()).ceil() as usize;
-                let deflection = Deflection {
-                    chord,
-                    angular: RING_ANGULAR,
-                    max_segments: cap,
-                    ..Deflection::default()
-                };
-                // A boundary that will not draw finer leaves the foot in
-                // the band, where the coarse rings left it.
-                face_boundary_in_chart_met(model, shape, deflection, tol)
-                    .ok()
-                    .flatten()
-            });
-            let Some(rings) = rings else {
-                return Ok(false);
-            };
-            match trim_side(prepared, Some(rings), chord, q, tol)? {
-                Trim::Inside => return Ok(true),
-                Trim::Outside => return Ok(false),
-                Trim::Band => {}
-            }
-        }
-        Ok(false)
     }
 }

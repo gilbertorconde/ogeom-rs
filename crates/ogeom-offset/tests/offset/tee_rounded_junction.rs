@@ -141,7 +141,7 @@ fn offset_faces_off(
     let nearest = |measures: &[ogeom_algo::PointDistance], p: Point| {
         measures
             .iter()
-            .map(|m| m.nearest(p, T).unwrap().0)
+            .map(|m| m.nearest(model, p, T).unwrap().0)
             .fold(f64::INFINITY, f64::min)
     };
     let (from, on) = (
@@ -417,7 +417,7 @@ fn leaning_tee(model: &mut Model, grow: f64) -> (Shape, Vec<Shape>) {
                 let d = |f: &Shape| {
                     ogeom_algo::PointDistance::of(model, f, T)
                         .unwrap()
-                        .nearest(at, T)
+                        .nearest(model, at, T)
                         .unwrap()
                         .0
                 };
@@ -509,7 +509,7 @@ fn moves_leaning(by: f64) {
         for p in &mesh.positions {
             let d = measures
                 .iter()
-                .map(|x| x.nearest(*p, T).unwrap().0)
+                .map(|x| x.nearest(&m, *p, T).unwrap().0)
                 .fold(f64::INFINITY, f64::min);
             nearest = nearest.min(d);
             if round {

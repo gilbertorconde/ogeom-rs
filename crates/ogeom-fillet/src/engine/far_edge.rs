@@ -2472,11 +2472,19 @@ fn proved(
             if reaches.contains(fi) {
                 continue;
             }
-            let d = faces.nearest(c, tol)?.0;
+            let d = faces.nearest(model, c, tol)?.0;
             let clear = d >= run.radius - eps
                 && (resting.contains(fi) || behind[*fi] || i == PROOF || {
                     let mut budget = MEASURES;
-                    clear_between(run, faces, (s, s + step), d, (HALVINGS, &mut budget), tol)?
+                    clear_between(
+                        model,
+                        run,
+                        faces,
+                        (s, s + step),
+                        d,
+                        (HALVINGS, &mut budget),
+                        tol,
+                    )?
                 });
             if !clear {
                 // A face the run rests on, takes in or closes on must stand
@@ -2501,6 +2509,7 @@ fn proved(
 /// interval; where it does not, the interval is halved, at most `depth`
 /// times and while `budget` distances are left to measure.
 fn clear_between(
+    model: &Model,
     run: &Run,
     faces: &PointDistance,
     (s0, s1): (f64, f64),
@@ -2516,7 +2525,7 @@ fn clear_between(
     let (Some(c0), Some(c1)) = (run.centre(s0), run.centre(s1)) else {
         return Ok(false);
     };
-    let d1 = faces.nearest(c1, tol)?.0;
+    let d1 = faces.nearest(model, c1, tol)?.0;
     if d0.min(d1) < run.radius - eps {
         return Ok(false);
     }
@@ -2531,10 +2540,10 @@ fn clear_between(
     let Some(cm) = run.centre(m) else {
         return Ok(false);
     };
-    let dm = faces.nearest(cm, tol)?.0;
+    let dm = faces.nearest(model, cm, tol)?.0;
     Ok(
-        clear_between(run, faces, (s0, m), d0, (depth - 1, budget), tol)?
-            && clear_between(run, faces, (m, s1), dm, (depth - 1, budget), tol)?,
+        clear_between(model, run, faces, (s0, m), d0, (depth - 1, budget), tol)?
+            && clear_between(model, run, faces, (m, s1), dm, (depth - 1, budget), tol)?,
     )
 }
 

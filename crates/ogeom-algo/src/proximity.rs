@@ -18,9 +18,12 @@
 //! owns the boundary case is in the same sweep.
 //!
 //! A face's interior approach is accepted only where its foot lands inside
-//! the face's trimming; a foot outside or too near the boundary is dropped,
-//! because the true nearest point of that configuration is on an edge and the
-//! edge pairs find it exactly.
+//! the face's trimming; a foot outside is dropped, because the true nearest
+//! point of that configuration is on an edge and the edge pairs find it
+//! exactly. A foot within the trimming rings' band of the boundary, where
+//! they cannot tell, is placed against rings drawn finer wherever it would
+//! change the answer by more than the finest band could, as
+//! [`PointDistance::nearest`] places a foot.
 //!
 //! # What the distance is between
 //!
@@ -33,7 +36,7 @@
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{Curve, SurfaceGeometry, Transformable, TrimmedCurve};
 use ogeom_math::{Point, Point2, Transform, Vector};
-use ogeom_mesh::{Deflection, face_boundary, inside_boundary};
+use ogeom_mesh::{Deflection, face_boundary, face_boundary_in_chart_met, inside_boundary};
 use ogeom_topo::{EdgeRepr, Model, NodeData, Shape, ShapeType, explore_unique};
 
 use crate::classify::{Periods, fold_toward_rings, parametric_band};
@@ -91,16 +94,29 @@ pub(crate) struct Prepared {
     /// from that lie inside the trim, in its order: they do not depend on
     /// the point measured, so they are read once.
     seeds: std::sync::OnceLock<Vec<(f64, f64)>>,
+    /// The face's rings drawn again at each of [`FINER`], as first needed;
+    /// `None` inside where they cannot be drawn within the chord.
+    finer: [std::sync::OnceLock<Option<Vec<Vec<Point2>>>>; 2],
+    /// The greatest tolerance the face's edges and vertices state, as
+    /// first needed.
+    stated: std::sync::OnceLock<f64>,
+    /// The face's edges with their curves and its vertices with their
+    /// points, placed, as first needed.
+    bounds: std::sync::OnceLock<Bounds>,
 }
 
 /// The minimum distance between two shapes' boundaries.
+///
+/// An approach with a point within the trimming rings' band of its face's
+/// boundary is placed as [`PointDistance::nearest`] places a foot.
 ///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if either shape
 /// has no vertices, edges or faces to measure to;
 /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if a handle fails to
-/// resolve.
+/// resolve; [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) where
+/// a nearer approach cannot be placed, as there.
 pub fn distance_between_shapes(
     model: &Model,
     a: &Shape,
@@ -110,7 +126,7 @@ pub fn distance_between_shapes(
 ) -> OgeomResult<ShapeDistance> {
     let ea = elements(model, a, tol)?;
     let eb = elements(model, b, tol)?;
-    distance_between_elements(&ea, &eb, options, tol)
+    distance_between_elements(model, &ea, &eb, options, tol)
 }
 
 /// A shape's boundary gathered once, to measure many points against.
@@ -147,17 +163,36 @@ impl PointDistance {
     /// face's foot stands outside its trim, its local feet inside it, sought
     /// from samples of the face, are candidates too.
     ///
+    /// A foot within the trimming rings' band of its face's boundary is
+    /// placed against rings drawn finer, down to the confusion distance,
+    /// wherever it is nearer than every other candidate by more than six
+    /// confusion distances in the face's frame. Within that the answer
+    /// stands for the truth, which is no nearer than the foot and no
+    /// farther than the answer. A foot the finest rings still leave in
+    /// their band is measured to its face's edges and vertices: within that
+    /// band's reach of one (the same six, and the greatest tolerance its
+    /// edges and vertices state), the nearest point there is a candidate in
+    /// its place; farther, the band misread the chart and the rings place
+    /// it. A foot in the band where its rings can be drawn no
+    /// finer is left where the answer is within that band's reach of it
+    /// (twice the confusion distance and four of its chords, and the same
+    /// tolerance), and refused where the answer is farther. `model` is the
+    /// one the shape was gathered from.
+    ///
     /// # Errors
     ///
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the shape
-    /// has no vertex, edge or face foot to measure to.
-    pub fn nearest(&self, p: Point, tol: Tolerances) -> OgeomResult<(f64, Point)> {
+    /// has no vertex, edge or face foot to measure to;
+    /// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) where a
+    /// nearer foot cannot be placed, as above.
+    pub fn nearest(&self, model: &Model, p: Point, tol: Tolerances) -> OgeomResult<(f64, Point)> {
         let mut best: Option<(f64, Point)> = None;
         let keep = |best: &mut Option<(f64, Point)>, d: f64, q: Point| {
             if d.is_finite() && best.is_none_or(|(held, _)| d < held) {
                 *best = Some((d, q));
             }
         };
+        let mut banded: Vec<Banded<Point>> = Vec::new();
         for element in &self.0 {
             match element {
                 Element::Vertex(_, q) => keep(&mut best, p.distance(*q), *q),
@@ -165,18 +200,37 @@ impl PointDistance {
                     let foot = project_on_curve(curve, p, 64, tol)?;
                     keep(&mut best, foot.distance, foot.point);
                 }
-                Element::Face(_, face) => {
+                Element::Face(shape, face) => {
                     let foot = project_on_surface(&face.world, p, 32, tol)?;
-                    if inside_trim(face, foot.point, tol)? {
+                    let side = trim_side(face, None, ring_chord(tol), foot.point, tol)?;
+                    if side == Trim::Inside {
                         keep(&mut best, foot.distance, foot.point);
-                    } else if !matches!(face.local, SurfaceGeometry::Plane(_)) {
+                        continue;
+                    }
+                    if side == Trim::Band {
+                        let end = (shape, &**face, foot.point, 0);
+                        banded.push(Banded::on(foot.distance, foot.point, &[end]));
+                    }
+                    if !matches!(face.local, SurfaceGeometry::Plane(_)) {
                         let held = best.map_or(f64::INFINITY, |(d, _)| d);
-                        if let Some((d, q)) = nearest_foot_inside(face, p, held, tol)? {
+                        let (found, near) = nearest_foot_inside(face, p, held, tol)?;
+                        if let Some((d, q)) = found {
                             keep(&mut best, d, q);
                         }
+                        banded.extend(
+                            near.into_iter()
+                                .map(|(d, q)| Banded::on(d, q, &[(shape, &**face, q, 0)])),
+                        );
                     }
                 }
             }
+        }
+        let moved = |_: &Point, moves: &[(usize, Point, Shape)]| {
+            let at = moves[0].1;
+            (p.distance(at), at)
+        };
+        if let Some(placed) = settle(model, best.map(|(d, _)| d), banded, moved, tol)? {
+            best = Some(placed);
         }
         best.ok_or_else(|| {
             ogeom_core::ogeom_err!(Construction, "a shape with no elements has no distance")
@@ -192,7 +246,8 @@ impl PointDistance {
     }
 
     /// Whether `point`, on the surface of the face at `index`, lies inside
-    /// that face's trim.
+    /// that face's trim, clear of its rings' band: a point in the band
+    /// reads as outside.
     pub(crate) fn inside_face(
         &self,
         index: usize,
@@ -205,6 +260,12 @@ impl PointDistance {
         }
     }
 }
+
+/// A point and its distance from the point measured.
+type Foot = (f64, Point);
+
+/// A face's edges with their curves and its vertices with their points.
+type Bounds = (Vec<(Shape, Curve)>, Vec<(Shape, Point)>);
 
 /// How many rows and columns of a face's parameter rectangle the local
 /// feet inside its trim are sought from.
@@ -223,17 +284,18 @@ const LOCAL_SEEDS: u32 = 8;
 /// Of feet at one distance, the one sought from the earlier sample is
 /// returned. The trim is read only at feet nearer than `held` and than
 /// every foot found inside it before them in order of distance, the only
-/// ones that can be returned.
+/// ones that can be returned. With it come those of them the rings leave
+/// in their band, for the caller to place.
 fn nearest_foot_inside(
     face: &Prepared,
     p: Point,
     held: f64,
     tol: Tolerances,
-) -> OgeomResult<Option<(f64, Point)>> {
+) -> OgeomResult<(Option<Foot>, Vec<Foot>)> {
     use ogeom_geom::Surface as _;
     let ((u0, u1), (v0, v1)) = face.world.domain();
     if ![u0, u1, v0, v1].iter().all(|x| x.is_finite()) {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     let samples = (0..LOCAL_SEEDS).flat_map(|i| {
         (0..LOCAL_SEEDS).map(move |j| {
@@ -282,12 +344,15 @@ fn nearest_foot_inside(
     }
     // A stable sort keeps feet at one distance in the order sought.
     feet.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut banded = Vec::new();
     for (d, q) in feet {
-        if inside_trim(face, q, tol)? {
-            return Ok(Some((d, q)));
+        match trim_side(face, None, ring_chord(tol), q, tol)? {
+            Trim::Inside => return Ok((Some((d, q)), banded)),
+            Trim::Band => banded.push((d, q)),
+            Trim::Outside => {}
         }
     }
-    Ok(None)
+    Ok((None, banded))
 }
 
 /// The elements of a shape (its vertices, edges and faces, placed) for
@@ -1154,15 +1219,17 @@ fn split<'a>(piece: &Piece<'a>, tol: Tolerances) -> Option<(Piece<'a>, Piece<'a>
 
 /// [`distance_between_shapes`] on elements already gathered.
 pub(crate) fn distance_between_prepared(
+    model: &Model,
     a: &Elements,
     b: &Elements,
     options: ExtremaOptions,
     tol: Tolerances,
 ) -> OgeomResult<ShapeDistance> {
-    distance_between_elements(&a.0, &b.0, options, tol)
+    distance_between_elements(model, &a.0, &b.0, options, tol)
 }
 
 fn distance_between_elements(
+    model: &Model,
     ea: &[Element],
     eb: &[Element],
     options: ExtremaOptions,
@@ -1173,14 +1240,37 @@ fn distance_between_elements(
     }
 
     let mut candidates: Vec<(f64, ClosestPair)> = Vec::new();
+    let mut banded: Vec<Banded<'_, ClosestPair>> = Vec::new();
     for element_a in ea {
         for element_b in eb {
-            approach(element_a, element_b, options, tol, &mut candidates)?;
+            approach(
+                element_a,
+                element_b,
+                options,
+                tol,
+                &mut candidates,
+                &mut banded,
+            )?;
         }
     }
     // A candidate that is not a number measures nothing; it neither wins
     // nor, compared equal, lets every other through.
     candidates.retain(|(d, _)| d.is_finite());
+    let held = candidates.iter().map(|(d, _)| *d).min_by(f64::total_cmp);
+    let moved = |pair: &ClosestPair, moves: &[(usize, Point, Shape)]| {
+        let mut pair = pair.clone();
+        for (side, at, on) in moves {
+            if *side == 0 {
+                (pair.point_a, pair.support_a) = (*at, on.clone());
+            } else {
+                (pair.point_b, pair.support_b) = (*at, on.clone());
+            }
+        }
+        (pair.point_a.distance(pair.point_b), pair)
+    };
+    if let Some(placed) = settle(model, held, banded, moved, tol)? {
+        candidates.push(placed);
+    }
     let Some(least) = candidates.iter().map(|(d, _)| *d).min_by(f64::total_cmp) else {
         ogeom_bail!(
             NotDone,
@@ -1210,82 +1300,420 @@ fn distance_between_elements(
     })
 }
 
-/// Candidate approaches between one pair of elements.
-fn approach(
-    a: &Element,
-    b: &Element,
+/// Candidate approaches between one pair of elements: into `out` those
+/// whose points on faces stand inside their trims, into `banded` those
+/// with a point the rings leave in their band and none outside.
+fn approach<'e>(
+    a: &'e Element,
+    b: &'e Element,
     options: ExtremaOptions,
     tol: Tolerances,
     out: &mut Vec<(f64, ClosestPair)>,
+    banded: &mut Vec<Banded<'e, ClosestPair>>,
 ) -> OgeomResult<()> {
-    let mut push = |distance: f64, pa: Point, pb: Point, sa: &Shape, sb: &Shape| {
-        out.push((
-            distance,
-            ClosestPair {
-                point_a: pa,
-                point_b: pb,
-                support_a: sa.clone(),
-                support_b: sb.clone(),
-            },
-        ));
+    let mut offer = |distance: f64,
+                     (pa, sa): (Point, &Shape),
+                     (pb, sb): (Point, &Shape),
+                     on: &[End<'e>]|
+     -> OgeomResult<()> {
+        let pair = ClosestPair {
+            point_a: pa,
+            point_b: pb,
+            support_a: sa.clone(),
+            support_b: sb.clone(),
+        };
+        let mut ends: smallvec::SmallVec<[End<'e>; 2]> = smallvec::SmallVec::new();
+        for &(shape, face, q, side) in on {
+            match trim_side(face, None, ring_chord(tol), q, tol)? {
+                Trim::Inside => {}
+                Trim::Outside => return Ok(()),
+                Trim::Band => ends.push((shape, face, q, side)),
+            }
+        }
+        if ends.is_empty() {
+            out.push((distance, pair));
+        } else {
+            banded.push(Banded::on(distance, pair, &ends));
+        }
+        Ok(())
     };
     match (a, b) {
         (Element::Vertex(sa, pa), Element::Vertex(sb, pb)) => {
-            push(pa.distance(*pb), *pa, *pb, sa, sb);
+            offer(pa.distance(*pb), (*pa, sa), (*pb, sb), &[])?;
         }
         (Element::Vertex(sa, pa), Element::Edge(sb, curve)) => {
             let foot = project_on_curve(curve, *pa, 64, tol)?;
-            push(foot.distance, *pa, foot.point, sa, sb);
+            offer(foot.distance, (*pa, sa), (foot.point, sb), &[])?;
         }
         (Element::Edge(sa, curve), Element::Vertex(sb, pb)) => {
             let foot = project_on_curve(curve, *pb, 64, tol)?;
-            push(foot.distance, foot.point, *pb, sa, sb);
+            offer(foot.distance, (foot.point, sa), (*pb, sb), &[])?;
         }
         (Element::Vertex(sa, pa), Element::Face(sb, face)) => {
             let foot = project_on_surface(&face.world, *pa, 32, tol)?;
-            if inside_trim(face, foot.point, tol)? {
-                push(foot.distance, *pa, foot.point, sa, sb);
-            }
+            let on = [(sb, &**face, foot.point, 1)];
+            offer(foot.distance, (*pa, sa), (foot.point, sb), &on)?;
         }
         (Element::Face(sa, face), Element::Vertex(sb, pb)) => {
             let foot = project_on_surface(&face.world, *pb, 32, tol)?;
-            if inside_trim(face, foot.point, tol)? {
-                push(foot.distance, foot.point, *pb, sa, sb);
-            }
+            let on = [(sa, &**face, foot.point, 0)];
+            offer(foot.distance, (foot.point, sa), (*pb, sb), &on)?;
         }
         (Element::Edge(sa, ca), Element::Edge(sb, cb)) => {
             let found = ogeom_intersect::extrema_curve_curve(ca, cb, options, tol)?;
             for near in &found.approaches {
-                push(near.distance, near.point_a, near.point_b, sa, sb);
+                offer(near.distance, (near.point_a, sa), (near.point_b, sb), &[])?;
             }
         }
         (Element::Edge(sa, curve), Element::Face(sb, face)) => {
             let found = ogeom_intersect::extrema_curve_surface(curve, &face.world, options, tol)?;
             for near in &found.approaches {
-                if inside_trim(face, near.point_b, tol)? {
-                    push(near.distance, near.point_a, near.point_b, sa, sb);
-                }
+                let on = [(sb, &**face, near.point_b, 1)];
+                offer(near.distance, (near.point_a, sa), (near.point_b, sb), &on)?;
             }
         }
         (Element::Face(sa, face), Element::Edge(sb, curve)) => {
             let found = ogeom_intersect::extrema_curve_surface(curve, &face.world, options, tol)?;
             for near in &found.approaches {
-                if inside_trim(face, near.point_b, tol)? {
-                    push(near.distance, near.point_b, near.point_a, sa, sb);
-                }
+                let on = [(sa, &**face, near.point_b, 0)];
+                offer(near.distance, (near.point_b, sa), (near.point_a, sb), &on)?;
             }
         }
         (Element::Face(sa, fa), Element::Face(sb, fb)) => {
             let found =
                 ogeom_intersect::extrema_surface_surface(&fa.world, &fb.world, options, tol)?;
             for near in &found.approaches {
-                if inside_trim(fa, near.point_a, tol)? && inside_trim(fb, near.point_b, tol)? {
-                    push(near.distance, near.point_a, near.point_b, sa, sb);
-                }
+                let on = [(sa, &**fa, near.point_a, 0), (sb, &**fb, near.point_b, 1)];
+                offer(near.distance, (near.point_a, sa), (near.point_b, sb), &on)?;
             }
         }
     }
     Ok(())
+}
+
+/// A candidate with one or more points on faces that the trimming rings
+/// leave in their band.
+pub(crate) struct Banded<'e, T> {
+    pub(crate) distance: f64,
+    pub(crate) found: T,
+    /// Each end the rings leave in their band.
+    ends: smallvec::SmallVec<[End<'e>; 2]>,
+}
+
+/// One end of a [`Banded`] candidate: the face's shape and surface, the
+/// point on it, and which of the candidate's points it is.
+pub(crate) type End<'e> = (&'e Shape, &'e Prepared, Point, usize);
+
+impl<'e, T> Banded<'e, T> {
+    pub(crate) fn on(distance: f64, found: T, ends: &[End<'e>]) -> Self {
+        Self {
+            distance,
+            found,
+            ends: ends.iter().copied().collect(),
+        }
+    }
+}
+
+/// Where a foot the coarse rings leave in their band stands once placed
+/// against finer ones.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Placed {
+    Inside,
+    Outside,
+    /// Still in the band at the finest chord, within that band's reach of
+    /// the face's edge or vertex `.1` at the point `.0`.
+    OnEdge(Point, Shape),
+    /// Still in the band where the rings can be drawn no finer, with that
+    /// band's reach: [`Prepared::reach`].
+    Left(f64),
+}
+
+/// The chords a face's rings are drawn again at, in confusion distances,
+/// finest last: a hundredth of [`ring_chord`] and a hundredth of that.
+const FINER: [f64; 2] = [1e2, 1.0];
+
+/// Of `banded`, the nearest once placed that is nearer than `held`, the
+/// distance of the best candidate found otherwise; `None` where there is
+/// none.
+///
+/// A candidate nearer than the answer by no more than its ends' finest
+/// band ([`Prepared::unplaced`]) is not placed: the truth is no nearer
+/// than it and no farther than the answer. Otherwise each end is
+/// placed ([`Prepared::place`]). A candidate with an end outside its face
+/// is dropped; one with every end inside stands as it is; one with an end
+/// left on an edge stands with that end moved to the edge's point,
+/// `rebuild` giving its distance and what it holds from the ends moved (by
+/// their index among the candidate's points, with the point and the edge
+/// or vertex it lies on): two points of the shapes that far apart. One
+/// with an end left where its rings can be drawn no finer is refused where
+/// the answer is farther than its reach.
+///
+/// # Errors
+///
+/// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) where a
+/// candidate is refused, as above; as the rings and projections report.
+pub(crate) fn settle<'e, T>(
+    model: &Model,
+    held: Option<f64>,
+    mut banded: Vec<Banded<'e, T>>,
+    rebuild: impl Fn(&T, &[(usize, Point, Shape)]) -> (f64, T),
+    tol: Tolerances,
+) -> OgeomResult<Option<(f64, T)>> {
+    banded.retain(|b| b.distance.is_finite());
+    banded.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    let mut left: Vec<(f64, f64)> = Vec::new();
+    let mut placed: Option<(f64, T)> = None;
+    let mut seen: Vec<((*const Prepared, Point), Placed)> = Vec::new();
+    for candidate in banded {
+        let bar = placed
+            .as_ref()
+            .map(|p| p.0)
+            .or(held)
+            .unwrap_or(f64::INFINITY);
+        if candidate.distance >= bar {
+            break;
+        }
+        let mut fine = 0.0;
+        for &(_, face, _, _) in &candidate.ends {
+            fine += face.unplaced(tol);
+        }
+        if bar - candidate.distance <= fine {
+            continue;
+        }
+        let mut outside = false;
+        let mut band = 0.0;
+        let mut moves = Vec::new();
+        for &(shape, face, q, side) in &candidate.ends {
+            // The same foot is often offered more than once, as the local
+            // feet of several samples; it is placed once.
+            let key = (core::ptr::from_ref(face), q);
+            let placed = match seen.iter().find(|(k, _)| *k == key) {
+                Some((_, placed)) => placed.clone(),
+                None => {
+                    let placed = face.place(model, shape, q, tol)?;
+                    seen.push((key, placed.clone()));
+                    placed
+                }
+            };
+            match placed {
+                Placed::Inside => {}
+                Placed::Outside => outside = true,
+                Placed::OnEdge(at, on) => moves.push((side, at, on)),
+                Placed::Left(reach) => band += reach,
+            }
+        }
+        if outside {
+            continue;
+        }
+        if band > 0.0 {
+            left.push((candidate.distance, band));
+            continue;
+        }
+        if moves.is_empty() {
+            placed = Some((candidate.distance, candidate.found));
+            break;
+        }
+        let (d, found) = rebuild(&candidate.found, &moves);
+        if d < bar {
+            placed = Some((d, found));
+        }
+    }
+    let answer = placed
+        .as_ref()
+        .map(|p| p.0)
+        .or(held)
+        .unwrap_or(f64::INFINITY);
+    if let Some(&(d, band)) = left.iter().find(|&&(d, band)| answer - d > band) {
+        ogeom_bail!(
+            NotDone,
+            "a face's nearest point at {d} lies in the band of its trim where its rings \
+             can be drawn no finer, and the nearest otherwise is {answer}, farther than \
+             the band's reach of {band}"
+        );
+    }
+    Ok(placed)
+}
+
+impl Prepared {
+    /// Where `q`, on the face's surface, stands against its rings drawn
+    /// again at each of [`FINER`] until one places it; `face` is its shape
+    /// in `model`.
+    ///
+    /// A point the finest rings still leave in their band is measured to
+    /// the face's edges and vertices in space. Within the band's reach of
+    /// one it is left on it. Farther, the band read through the chart's
+    /// tangents reached past the edges (a tangent that runs at no speed at
+    /// the point reads its whole chart direction as near), and the rings
+    /// place it: a point that far from every edge is not between the rings
+    /// and the boundary they keep within the chord of.
+    pub(crate) fn place(
+        &self,
+        model: &Model,
+        face: &Shape,
+        q: Point,
+        tol: Tolerances,
+    ) -> OgeomResult<Placed> {
+        let mut drawn = ring_chord(tol);
+        let mut finest = None;
+        for (level, share) in FINER.iter().enumerate() {
+            let chord = tol.confusion() * share;
+            let rings = self.finer[level].get_or_init(|| {
+                // A curve's segments at a chord grow as the chord's inverse
+                // square root, and so does the cap: the coarse rings' cap
+                // scaled by as much.
+                let coarse = Deflection::default().max_segments;
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    clippy::cast_precision_loss
+                )]
+                let cap = (coarse as f64 * (ring_chord(tol) / chord).sqrt()).ceil() as usize;
+                let deflection = Deflection {
+                    chord,
+                    angular: RING_ANGULAR,
+                    max_segments: cap,
+                    ..Deflection::default()
+                };
+                face_boundary_in_chart_met(model, face, deflection, tol)
+                    .ok()
+                    .flatten()
+            });
+            let Some(rings) = rings else {
+                return Ok(Placed::Left(self.reach(model, face, drawn, tol)?));
+            };
+            drawn = chord;
+            match trim_side(self, Some(rings), chord, q, tol)? {
+                Trim::Inside => return Ok(Placed::Inside),
+                Trim::Outside => return Ok(Placed::Outside),
+                Trim::Band => finest = Some(rings),
+            }
+        }
+        let reach = self.reach(model, face, drawn, tol)?;
+        let Some(rings) = finest else {
+            return Ok(Placed::Left(reach));
+        };
+        if let Some((off, at, on)) = self.nearest_edge(model, face, q, tol)?
+            && off <= reach
+        {
+            return Ok(Placed::OnEdge(at, on));
+        }
+        Ok(
+            if inside_boundary(rings, self.chart_point(rings, q, tol)?) {
+                Placed::Inside
+            } else {
+                Placed::Outside
+            },
+        )
+    }
+
+    /// `q`, on the face's surface, in its chart carried toward `rings`.
+    fn chart_point(&self, rings: &[Vec<Point2>], q: Point, tol: Tolerances) -> OgeomResult<Point2> {
+        let local = self.to_local.apply(q);
+        let (u, v) = project_on_surface(&self.local, local, 32, tol)?.parameters;
+        Ok(fold_toward_rings(self.periods, rings, Point2::new(u, v)))
+    }
+
+    /// The nearest point to `q` of the face's edges and vertices, as their
+    /// projections find it, with its distance and the edge or vertex it
+    /// lies on; `None` for a face with neither.
+    fn nearest_edge(
+        &self,
+        model: &Model,
+        face: &Shape,
+        q: Point,
+        tol: Tolerances,
+    ) -> OgeomResult<Option<(f64, Point, Shape)>> {
+        let (curves, points) = match self.bounds.get() {
+            Some(held) => held,
+            None => {
+                let mut curves = Vec::new();
+                for edge in explore_unique(model, face, ShapeType::Edge)? {
+                    if let Some((curve, range)) = crate::placed_edge_curve(model, &edge, tol)? {
+                        use ogeom_geom::Curve3d as _;
+                        let curve = if range == curve.domain() {
+                            curve
+                        } else {
+                            TrimmedCurve::new(curve, range.0, range.1, tol)?.into()
+                        };
+                        curves.push((edge, curve));
+                    }
+                }
+                let mut points = Vec::new();
+                for vertex in explore_unique(model, face, ShapeType::Vertex)? {
+                    if let Some(data) = model.node(&vertex).and_then(|n| n.data().as_vertex()) {
+                        let at = vertex.transform(model.datums())?.apply(data.point);
+                        points.push((vertex, at));
+                    }
+                }
+                self.bounds.get_or_init(|| (curves, points))
+            }
+        };
+        let mut best: Option<(f64, Point, &Shape)> = None;
+        for (vertex, at) in points {
+            let d = at.distance(q);
+            if best.is_none_or(|(held, _, _)| d < held) {
+                best = Some((d, *at, vertex));
+            }
+        }
+        for (edge, curve) in curves {
+            let foot = project_on_curve(curve, q, 64, tol)?;
+            if best.is_none_or(|(held, _, _)| foot.distance < held) {
+                best = Some((foot.distance, foot.point, edge));
+            }
+        }
+        Ok(best.map(|(d, at, on)| (d, at, on.clone())))
+    }
+
+    /// How far in space a point that the face's rings drawn at `chord`
+    /// leave in their band may stand from its edges. The rings are drawn
+    /// within the chord of the edges and the band reaches the chord and the
+    /// confusion distance about the point, read through the chart's
+    /// tangents there, so an edge stands within the confusion distance and
+    /// two chords of it to first order: twice that, for what the first
+    /// order leaves out, and the greatest tolerance the face's edges and
+    /// vertices state, how far their curves may stand from the pcurves the
+    /// rings follow; in the face's frame, carried into space by its
+    /// placement's scale. Where the chart's tangents mislead the band, a
+    /// point farther than this from the edges is placed by the rings
+    /// instead ([`Prepared::place`]), and [`settle`] holds the answer to
+    /// it where the rings cannot be drawn finer.
+    pub(crate) fn reach(
+        &self,
+        model: &Model,
+        face: &Shape,
+        chord: f64,
+        tol: Tolerances,
+    ) -> OgeomResult<f64> {
+        let stated = match self.stated.get() {
+            Some(&stated) => stated,
+            None => {
+                let mut most = 0.0_f64;
+                for edge in explore_unique(model, face, ShapeType::Edge)? {
+                    if let Some(NodeData::Edge(data)) = model.node(&edge).map(|n| n.data()) {
+                        most = most.max(data.tolerance.get());
+                    }
+                }
+                for vertex in explore_unique(model, face, ShapeType::Vertex)? {
+                    if let Some(data) = model.node(&vertex).and_then(|n| n.data().as_vertex()) {
+                        most = most.max(data.tolerance.get());
+                    }
+                }
+                *self.stated.get_or_init(|| most)
+            }
+        };
+        let scale = self.placement.scale_factor().abs();
+        Ok(2.0f64.mul_add(tol.confusion() + 2.0 * chord, stated) * scale)
+    }
+
+    /// How much nearer than an answer a foot on the face may be and go
+    /// unplaced: the finest band's width about the point, twice over, in
+    /// space. The truth is no nearer than the foot and no farther than the
+    /// answer, so the answer is then as good as the trim can be drawn. The
+    /// edges' stated tolerance is left out, as it says where the edges may
+    /// stand, not how near the face comes.
+    pub(crate) fn unplaced(&self, tol: Tolerances) -> f64 {
+        6.0 * tol.confusion() * self.placement.scale_factor().abs()
+    }
 }
 
 /// Whether a world-space point on a face's surface lands inside its trimming.
@@ -1293,8 +1721,8 @@ fn approach(
 /// Asked in the stored surface's own parameter space: the point is carried
 /// into the face's frame and projected there, exactly as `classify_on_face`
 /// does it, because rings and world-surface parameters need not agree under a
-/// placement that scales. Too near the boundary counts as outside: the edge
-/// pairs own that candidate and answer it exactly.
+/// placement that scales. Too near the boundary counts as outside: readers
+/// that need such a point placed take [`trim_side`]'s answer instead.
 fn inside_trim(face: &Prepared, world_point: Point, tol: Tolerances) -> OgeomResult<bool> {
     Ok(trim_side(face, None, ring_chord(tol), world_point, tol)? == Trim::Inside)
 }
@@ -1427,6 +1855,9 @@ fn elements(model: &Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Vec<El
                 placement,
                 span,
                 seeds: std::sync::OnceLock::new(),
+                finer: Default::default(),
+                stated: std::sync::OnceLock::new(),
+                bounds: std::sync::OnceLock::new(),
             }),
         ));
     }
@@ -1538,7 +1969,7 @@ mod tests {
                     };
                     let query = point(minor + offset);
                     let exact = point(minor);
-                    let (found, foot) = distance.nearest(query, T).unwrap();
+                    let (found, foot) = distance.nearest(&model, query, T).unwrap();
                     assert!(
                         (found - offset.abs()).abs() <= T.confusion(),
                         "seam={seam}, v={v}, offset={offset}: {found}"
@@ -2265,9 +2696,15 @@ mod tests {
             0.2,
         );
         let of = |s: &Shape| Elements::of(&model, s, T).unwrap();
-        let met = distance_between_prepared(&of(&wheel), &of(&tube), ExtremaOptions::default(), T)
-            .unwrap()
-            .distance;
+        let met = distance_between_prepared(
+            &model,
+            &of(&wheel),
+            &of(&tube),
+            ExtremaOptions::default(),
+            T,
+        )
+        .unwrap()
+        .distance;
         assert!(met <= T.confusion(), "{met}");
         assert!(
             !of(&wheel)

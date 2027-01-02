@@ -115,7 +115,7 @@ fn a_ball_resting_across_a_line_into_its_tangent_arc_holds_its_balls() {
                 on_the_edge += 1;
             }
             let centre = Point::new(cx, cy, (BALL * BALL - h * h).sqrt());
-            let (gap, _) = boundary.nearest(centre, T).unwrap();
+            let (gap, _) = boundary.nearest(&model, centre, T).unwrap();
             // The round is a fit: the rounds this engine builds on a pin
             // beside a straight edge stand 1.4e-6 off their balls, and a
             // spline smooth across the joint stands 1e-5 off them.

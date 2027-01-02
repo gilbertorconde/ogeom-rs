@@ -168,7 +168,7 @@ fn a_face_s_nearest_point_inside_its_trim_beats_its_edges() {
     );
     let (got, at) = PointDistance::of(&model, &face, T)
         .unwrap()
-        .nearest(p, T)
+        .nearest(&model, p, T)
         .unwrap();
     eprintln!("nearest {got} at {at:?}; the face's grid {on_face}, its edges' {on_edges}");
     assert!(
@@ -193,9 +193,9 @@ fn a_face_measured_many_times_answers_each_point_alike() {
             );
             let fresh = PointDistance::of(&model, &face, T)
                 .unwrap()
-                .nearest(p, T)
+                .nearest(&model, p, T)
                 .unwrap();
-            assert_eq!(measure.nearest(p, T).unwrap(), fresh, "from {p:?}");
+            assert_eq!(measure.nearest(&model, p, T).unwrap(), fresh, "from {p:?}");
         }
     }
 }

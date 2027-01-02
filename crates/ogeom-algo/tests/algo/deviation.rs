@@ -19,7 +19,7 @@ fn at(x: f64, y: f64, z: f64) -> Frame {
 fn off(model: &Model, shape: &Shape, p: Point) -> f64 {
     PointDistance::of(model, shape, T)
         .unwrap()
-        .nearest(p, T)
+        .nearest(model, p, T)
         .unwrap()
         .0
 }

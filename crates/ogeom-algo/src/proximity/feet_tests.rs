@@ -163,7 +163,7 @@ fn a_foot_s_trim_is_read_only_where_it_could_be_kept() {
     let measure = PointDistance::of(&model, &face, T).unwrap();
     let mut outside = 0;
     for p in points_over() {
-        let got = measure.nearest(p, T).unwrap();
+        let got = measure.nearest(&model, p, T).unwrap();
         let Element::Face(_, prepared) = measure.0.last().unwrap() else {
             unreachable!()
         };
@@ -198,7 +198,7 @@ fn a_measurement_reads_few_trims_past_its_surface_s_foot() {
     let points = points_over();
     // A first pass reads the face's seeds for both.
     for &p in &points {
-        measure.nearest(p, T).unwrap();
+        measure.nearest(&model, p, T).unwrap();
     }
     let mut reference = std::time::Duration::MAX;
     let mut took = std::time::Duration::MAX;
@@ -211,7 +211,7 @@ fn a_measurement_reads_few_trims_past_its_surface_s_foot() {
         reference = reference.min(every);
         let (_, kept) = cpu_time::cpu_time(|| {
             for &p in &points {
-                measure.nearest(p, T).unwrap();
+                measure.nearest(&model, p, T).unwrap();
             }
         });
         took = took.min(kept);
