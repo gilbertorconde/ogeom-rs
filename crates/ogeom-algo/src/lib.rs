@@ -95,6 +95,8 @@ pub use extend::{Extension, extend_face};
 pub use fill_n::{FillBoundary, FillSide, Filled, make_filling_n};
 #[cfg(feature = "test-hooks")]
 pub use mass_chart::chart_samples_counted;
+#[cfg(feature = "test-hooks")]
+pub use pcurve_gap::refined_spans_counted;
 // The blend engine's side of the filling: held inside a region, or fitted
 // once on a given net.
 pub use deviation::{

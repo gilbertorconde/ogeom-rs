@@ -172,9 +172,34 @@ fn peak_about(
 ///
 /// # Errors
 ///
-/// As `gap`.
+/// [`OgeomError::Cancelled`](ogeom_core::OgeomError::Cancelled) if the
+/// active watch is cancelled; otherwise as `gap`.
 pub(crate) fn widest_refined(
     gap: &impl Fn(f64) -> OgeomResult<Option<Vector>>,
+    breaks: &[f64],
+    floor: f64,
+    settle: f64,
+    finest: f64,
+) -> OgeomResult<f64> {
+    widest_refined_by_two(gap, gap, f64::INFINITY, breaks, floor, settle, finest)
+}
+
+/// [`widest_refined`] over two readings of one gap: each span is read by
+/// `first`, unless one of its samples that way stands past `past`, when
+/// the span and every span halved from it are read by `second` alone. Both
+/// must bound the gap from above: a span `first` settles at no more than
+/// the widest already found is closed there, `second` having nothing to
+/// add to it. A span is never bounded by samples of both, so no sample's choice
+/// between them, rounding's included, enters a bound: each is settled as
+/// either reading alone would settle it.
+///
+/// # Errors
+///
+/// As [`widest_refined`].
+pub(crate) fn widest_refined_by_two(
+    first: &impl Fn(f64) -> OgeomResult<Option<Vector>>,
+    second: &impl Fn(f64) -> OgeomResult<Option<Vector>>,
+    past: f64,
     breaks: &[f64],
     floor: f64,
     settle: f64,
@@ -189,17 +214,57 @@ pub(crate) fn widest_refined(
     cuts.dedup();
     let at = cuts
         .iter()
-        .map(|f| gap(*f))
+        .map(|f| first(*f))
         .collect::<OgeomResult<Vec<Option<Vector>>>>()?;
-    let mut spans: Vec<(f64, f64, Option<Vector>, Option<Vector>)> = cuts
+    // A span's ends, the gap at each, and whether it is read by `second`.
+    type Span = (f64, f64, Option<Vector>, Option<Vector>, bool);
+    let mut spans: Vec<Span> = cuts
         .windows(2)
         .zip(at.windows(2))
-        .map(|(f, g)| (f[0], f[1], g[0], g[1]))
+        .map(|(f, g)| (f[0], f[1], g[0], g[1], false))
         .collect();
+    let beyond = |g: &Option<Vector>| g.is_some_and(|g| g.magnitude() > past);
+    // Spans side by side share their ends: each point is read by
+    // `second` once.
+    let mut read: ogeom_core::FastMap<u64, Option<Vector>> = ogeom_core::FastMap::default();
+    let mut once_by_second = |f: f64| -> OgeomResult<Option<Vector>> {
+        if let Some(g) = read.get(&f.to_bits()) {
+            return Ok(*g);
+        }
+        let g = second(f)?;
+        read.insert(f.to_bits(), g);
+        Ok(g)
+    };
     let mut widest: f64 = 0.0;
-    while let Some((a, b, ga, gb)) = spans.pop() {
+    while let Some((a, b, mut ga, mut gb, mut by_second)) = spans.pop() {
+        ogeom_core::progress::checkpoint()?;
+        #[cfg(feature = "test-hooks")]
+        SPANS_READ.with(|read| read.set(read.get().map(|n| n + 1)));
         let middle = f64::midpoint(a, b);
-        let gm = gap(middle)?;
+        let mut gm = if by_second {
+            once_by_second(middle)?
+        } else {
+            first(middle)?
+        };
+        let adds_nothing = || {
+            let (Some(va), Some(vm), Some(vb)) = (ga, gm, gb) else {
+                return false;
+            };
+            let sampled = va.magnitude().max(vm.magnitude()).max(vb.magnitude());
+            let bent = (vm - (va + vb) * 0.5).magnitude();
+            bent <= settle && sampled + bent <= widest
+        };
+        if !by_second && (beyond(&ga) || beyond(&gm) || beyond(&gb)) {
+            if adds_nothing() {
+                continue;
+            }
+            (ga, gm, gb) = (
+                once_by_second(a)?,
+                once_by_second(middle)?,
+                once_by_second(b)?,
+            );
+            by_second = true;
+        }
         let sampled = [ga, gm, gb]
             .iter()
             .flatten()
@@ -216,11 +281,35 @@ pub(crate) fn widest_refined(
         } else if b - a <= finest {
             widest = widest.max(sampled);
         } else {
-            spans.push((a, middle, ga, gm));
-            spans.push((middle, b, gm, gb));
+            spans.push((a, middle, ga, gm, by_second));
+            spans.push((middle, b, gm, gb, by_second));
         }
     }
     Ok(widest)
+}
+
+#[cfg(feature = "test-hooks")]
+std::thread_local! {
+    static SPANS_READ: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+}
+
+/// Run `f` and count the spans [`widest_refined`] reads on this thread,
+/// each bounded or halved once: a measure of the work bounding a pcurve's
+/// gap between samples does that, unlike its time, does not move with the
+/// machine. Present only with the `test-hooks` feature.
+#[cfg(feature = "test-hooks")]
+pub fn refined_spans_counted<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPANS_READ.set(self.0);
+        }
+    }
+    let restore = Restore(SPANS_READ.replace(Some(0)));
+    let out = f();
+    let read = SPANS_READ.get().unwrap_or_default();
+    drop(restore);
+    (out, read)
 }
 
 /// Where `curve`'s smoothness may drop inside `range`, as fractions of the
@@ -257,9 +346,12 @@ fn fractions(knots: &ogeom_math::KnotVector, range: (f64, f64)) -> Vec<f64> {
 
 /// The distance from `target` to the nearest point of `curve` over `range`:
 /// a scan, then a golden-section search about each sample nearer than the
-/// samples beside it. A closed curve's two ends are one point, and a target
-/// just short of one end is nearest a point beside that end, though the
-/// other end's sample ties with it.
+/// samples beside it, its answer polished by [`polished_foot`] and the
+/// nearest of these taken; a sample beside its foot stands for it only
+/// where nearer past rounding. A closed
+/// curve's two ends are one point, and a target just short of one end is
+/// nearest a point beside that end, though the other end's sample ties with
+/// it.
 pub(crate) fn nearest_on_stretch(
     curve: &Curve,
     range: (f64, f64),
@@ -277,6 +369,8 @@ pub(crate) fn nearest_point_on_stretch(
     tol: Tolerances,
 ) -> OgeomResult<(f64, f64)> {
     const SCAN: u32 = 64;
+    #[cfg(test)]
+    SEARCHES.with(|n| n.set(n.get() + 1));
     let at = |t: f64| -> OgeomResult<f64> { Ok(curve.point_at(t, tol)?.distance(target)) };
     let step = (range.1 - range.0) / f64::from(SCAN);
     let scan = (0..=SCAN)
@@ -287,11 +381,9 @@ pub(crate) fn nearest_point_on_stretch(
         .collect::<OgeomResult<Vec<(f64, f64)>>>()?;
     let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
     let ratio = (5.0_f64.sqrt() - 1.0) / 2.0;
+    let rounding = rounding_about(target);
     let mut nearest = (range.0, f64::INFINITY);
     for (k, &(t, d)) in scan.iter().enumerate() {
-        if d < nearest.1 {
-            nearest = (t, d);
-        }
         let low = k == 0 || scan[k - 1].1 >= d;
         let high = k + 1 == scan.len() || scan[k + 1].1 >= d;
         if !(low && high) {
@@ -307,12 +399,84 @@ pub(crate) fn nearest_point_on_stretch(
             }
         }
         let middle = f64::midpoint(a, b);
-        let d = at(middle)?;
-        if d < nearest.1 {
-            nearest = (middle, d);
+        let mut found = (middle, at(middle)?);
+        let bracket = ((t - step.abs()).max(lo), (t + step.abs()).min(hi));
+        if let Some(foot) = polished_foot(curve, middle, bracket, target, tol) {
+            // The two stand within rounding of one distance; the foot is
+            // the polished one, and the distance never the wider.
+            let d = at(foot)?;
+            if d <= found.1 + rounding {
+                found = (foot, d.min(found.1));
+            }
+        }
+        // The sample itself, where it is nearer past rounding: beside the
+        // foot it ties with it, and would stand for it only by rounding.
+        if d < found.1 - rounding {
+            found = (t, d);
+        }
+        if found.1 < nearest.1 {
+            nearest = found;
         }
     }
     Ok(nearest)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The searches [`nearest_point_on_stretch`] has run on this thread.
+    pub(crate) static SEARCHES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// How far apart two distances from `p` may read and be one distance: a
+/// few units in the last place of its coordinates.
+pub(crate) fn rounding_about(p: Point) -> f64 {
+    16.0 * f64::EPSILON * p.to_vector().magnitude().max(1.0)
+}
+
+/// The foot of `target` on `curve` from `t`, by Newton's method on the
+/// offset from the curve to the target standing square to the curve, each
+/// step kept within `within`: a foot past one of its ends is read at that
+/// end, where the distance falls toward it. `Some` only once a step moves
+/// the point along the curve by no more than the rounding of `target`'s
+/// coordinates, the distance bending up there: a least of the distance
+/// within `within`, though not always the least, which is for the caller
+/// to compare with others. `None` where a few steps do not settle,
+/// where the curve bends so that the point is no nearest point, or where
+/// the curve's second derivative cannot be had.
+///
+/// The distance is flat about its least, so a search comparing distances
+/// settles only where they differ by more than their rounding: within
+/// `sqrt(2 d e)` along the curve, for a distance `d` read to `e`. Far from
+/// the origin that is wider than the confusion distance, and an offset
+/// measured to such a foot leans along the curve by as much. The offset's
+/// component along the curve is read to its rounding, so a foot this
+/// settles on stands within rounding of its place.
+pub(crate) fn polished_foot(
+    curve: &Curve,
+    t: f64,
+    within: (f64, f64),
+    target: Point,
+    tol: Tolerances,
+) -> Option<f64> {
+    const STEPS: usize = 4;
+    let rounding = rounding_about(target);
+    let mut t = t;
+    for _ in 0..STEPS {
+        let jet = curve.derivatives_at(t, 2, tol).ok()?;
+        let (point, d1, d2) = (*jet.first()?, *jet.get(1)?, *jet.get(2)?);
+        let off = point - target.to_vector();
+        let slope = d1.dot(d1) + off.dot(d2);
+        if slope.is_nan() || slope <= 0.0 {
+            return None;
+        }
+        let next = (t - off.dot(d1) / slope).clamp(within.0, within.1);
+        let last = (next - t).abs() * d1.magnitude();
+        t = next;
+        if last <= rounding {
+            return Some(t);
+        }
+    }
+    None
 }
 
 /// The widest gap between `edge`'s curve and any of its pcurves at the
@@ -539,6 +703,37 @@ mod tests {
         let target = circle.point_at(range.1 - 0.01, T).unwrap();
         let nearest = nearest_on_stretch(&circle, range, target, T).unwrap();
         assert!(nearest < 1e-9, "{nearest}");
+    }
+
+    /// A point standing a hundredth above a circle a million from the
+    /// origin, square to its plane, has its foot where it stands above:
+    /// found to the rounding of the points, where comparing distances
+    /// alone settles only within a few confusion distances along the rim.
+    #[test]
+    fn the_foot_of_a_point_above_a_far_circle_is_found_to_rounding() {
+        use ogeom_geom::CircleCurve;
+        use ogeom_math::{Circle, Direction, Frame};
+        let frame = Frame::new(
+            Point::new(1e6, 2e5, -1e6),
+            Direction::new(Vector::new(1.0, 2.0, 3.0), T).unwrap(),
+            Direction::new(Vector::new(2.0, -1.0, 0.0), T).unwrap(),
+            T,
+        )
+        .unwrap();
+        let radius = 0.03;
+        let circle: Curve = CircleCurve::new(Circle::new(frame, radius, T).unwrap()).into();
+        let range = (0.0, core::f64::consts::TAU);
+        for k in 0..8 {
+            let angle = 0.3 + 0.7 * f64::from(k);
+            let target = circle.point_at(angle, T).unwrap() + frame.z().vector() * 0.01;
+            let (foot, distance) = nearest_point_on_stretch(&circle, range, target, T).unwrap();
+            let along = (foot - angle).abs() * radius;
+            assert!(
+                along <= 5e-9,
+                "at {angle}: the foot is {along:e} along the rim"
+            );
+            assert!((distance - 0.01).abs() <= 1e-9, "at {angle}: {distance}");
+        }
     }
 
     /// A pcurve rising to a corner half way between two samples, along a
