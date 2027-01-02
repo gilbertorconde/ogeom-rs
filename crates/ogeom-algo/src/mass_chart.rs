@@ -1312,11 +1312,11 @@ impl Split {
     }
 }
 
-/// Whether a pcurve of the face runs beside its edge's curve (see
-/// [`Fit::Beside`]) further than a confusion distance: the region its
-/// pcurves bound then leaves a strip open against the neighbour across
-/// that edge, which only the chart loops close. Only edges stating that
-/// much are read.
+/// Whether a pcurve of the face may stand off its edge's curve by more than
+/// a confusion distance, as [`lifted_off`] bounds it, or its edge names a
+/// curve not in the model: the region its pcurves bound is then not the
+/// face's to rounding. Only the chart loops, which close the strip between
+/// a pcurve and its curve or turn the face away, take such a face.
 pub(crate) fn runs_wide_of_an_edge(
     model: &Model,
     face: &Shape,
@@ -1334,9 +1334,6 @@ pub(crate) fn runs_wide_of_an_edge(
             let Some(edge_data) = model.node(&edge).and_then(|n| n.data().as_edge()) else {
                 continue;
             };
-            if edge_data.tolerance.get() <= tol.confusion() {
-                continue;
-            }
             let (ids, range) = match edge_data.pcurve_for(data.surface, edge.location()) {
                 Some(EdgeRepr::PCurve { curve, range, .. }) => (vec![*curve], *range),
                 Some(EdgeRepr::Seam {
@@ -1356,22 +1353,30 @@ pub(crate) fn runs_wide_of_an_edge(
             let Some((placed, split)) = placed.as_ref() else {
                 continue;
             };
+            let Some(found) = placed_curve(model, &edge, split, tol)? else {
+                continue;
+            };
+            let Some((curve, curve_range)) = found else {
+                return Ok(true);
+            };
             for id in ids {
-                let Some(curve) = model.geometry().pcurve(id) else {
-                    continue;
+                let Some(pcurve) = model.geometry().pcurve(id) else {
+                    return Ok(true);
                 };
                 let segment = Segment {
                     edge: edge.clone(),
-                    curve: curve.clone(),
+                    curve: pcurve.clone(),
                     t0: range.0,
                     t1: range.1,
                     shift: Vector2::new(0.0, 0.0),
                     swapped: false,
                     ribbon: None,
                 };
-                if let Fit::Beside(ribbon) =
-                    fit_to_edge(model, &edge, placed, split, &segment, tol)?
-                    && ribbon.reach > tol.confusion()
+                // Read against what the edge states, as the chart walk
+                // reads it, which then finds it remembered.
+                let reach = (tol.confusion() * 100.0).max(edge_data.tolerance.get());
+                if lifted_off(&curve, curve_range, placed, &segment, reach, tol)?.widest
+                    > tol.confusion()
                 {
                     return Ok(true);
                 }
@@ -2547,27 +2552,28 @@ enum Fit {
     Off,
 }
 
-/// How a piece's pcurve, lifted through the surface, lies against its
-/// edge's own curve. The two curves need not share a parameter, so each
-/// lifted point is measured against the nearest point of the edge's curve
-/// over its range.
-fn fit_to_edge(
+/// An edge's own curve and its range, or `None` where the edge names a
+/// curve not in the model.
+type PlacedCurve = Option<(Curve, (f64, f64))>;
+
+/// An edge's own curve placed as `split` leaves its face's surface, with
+/// its range carried across: `None` for an edge with no curve, and
+/// `Some(None)` for one naming a curve not in the model.
+fn placed_curve(
     model: &Model,
     edge: &Shape,
-    placed: &SurfaceGeometry,
     split: &Split,
-    segment: &Segment,
     tol: Tolerances,
-) -> OgeomResult<Fit> {
+) -> OgeomResult<Option<PlacedCurve>> {
     let Some(EdgeRepr::Curve3d { curve, range, .. }) = model
         .node(edge)
         .and_then(|n| n.data().as_edge())
         .and_then(|d| d.curve3d())
     else {
-        return Ok(Fit::Along);
+        return Ok(None);
     };
     let Some(stored) = model.geometry().curve(*curve) else {
-        return Ok(Fit::Off);
+        return Ok(Some(None));
     };
     // The edge's placement may scale against the face's, which rescales a
     // length parameter: its range is carried across with the curve.
@@ -2578,10 +2584,30 @@ fn fit_to_edge(
         curve = curve.transformed(&shift, tol)?;
     }
     let (from, to) = (stored.domain(), curve.domain());
-    let range = &(
+    let range = (
         ogeom_geom::carried(range.0, from, to),
         ogeom_geom::carried(range.1, from, to),
     );
+    Ok(Some(Some((curve, range))))
+}
+
+/// How a piece's pcurve, lifted through the surface, lies against its
+/// edge's own curve, as [`lifted_off`] bounds the distance between them.
+fn fit_to_edge(
+    model: &Model,
+    edge: &Shape,
+    placed: &SurfaceGeometry,
+    split: &Split,
+    segment: &Segment,
+    tol: Tolerances,
+) -> OgeomResult<Fit> {
+    let Some(found) = placed_curve(model, edge, split, tol)? else {
+        return Ok(Fit::Along);
+    };
+    let Some((curve, range)) = found else {
+        return Ok(Fit::Off);
+    };
+    let range = &range;
     let stated = model
         .node(edge)
         .and_then(|n| n.data().as_edge())
@@ -2592,55 +2618,21 @@ fn fit_to_edge(
         let at = into_domain(placed, at);
         placed.point_at(at.x, at.y, tol)
     };
-    // How far the lifted point at `t` stands from the curve: the nearest
-    // of a sampling, and where that does not put it on the curve, the feet
-    // Newton's method finds from the curve's point the same share of the
-    // way along, either way round. Each is a
-    // point of the curve, so the least bounds the distance from above: a
-    // sampling alone can settle on the far side of a narrow lobe, whose
-    // samples stand nearer the point than the lobe's own between them.
-    let off_at = |t: f64| -> OgeomResult<f64> {
-        let at = lifted(t)?;
-        let share = if segment.t1 == segment.t0 {
-            0.0
-        } else {
-            (t - segment.t0) / (segment.t1 - segment.t0)
-        };
-        let mut off = nearest(&curve, *range, at, tol)?;
-        if off <= tol.confusion() {
-            return Ok(off);
-        }
-        for guess in [
-            range.0 + (range.1 - range.0) * share,
-            range.1 + (range.0 - range.1) * share,
-        ] {
-            let tau = foot_on(&curve, *range, at, guess, tol)?;
-            off = off.min(curve.point_at(tau, tol)?.distance(at));
-        }
-        Ok(off)
-    };
-    let mut seen: f64 = 0.0;
-    let mut within_stated = true;
-    for k in 1..=5 {
-        let t = segment.t0 + (segment.t1 - segment.t0) * f64::from(k) / 6.0;
-        let off = off_at(t)?;
-        seen = seen.max(off);
-        if off > reach {
-            within_stated = false;
-            break;
-        }
-    }
-    // A fitted pcurve can meet the curve at every inner sample and stray
-    // towards its ends, where it answers to its vertices' tolerance rather
-    // than the edge's: the ends ask for a strip but do not refuse one.
-    if within_stated {
-        for t in [segment.t0, segment.t1] {
-            seen = seen.max(off_at(t)?);
-        }
-    }
-    if seen <= tol.confusion() && within_stated {
+    // Bounded, not sampled: a narrow lobe of either curve between samples
+    // would read as the two agreeing.
+    let gap = lifted_off(&curve, *range, placed, segment, reach, tol)?;
+    let seen = gap.widest;
+    if seen <= tol.confusion() {
         return Ok(Fit::Along);
     }
+    // The bound is sharp to a quarter of a confusion distance about
+    // `reach`, and an edge stating the gap it was measured at states it to
+    // about as much. A piece standing further off than the edge states
+    // over a short stretch (a swing round a pole, a fit measured at
+    // samples) moves the region it bounds by no more than the strip
+    // between it and the curve, which averaging within `reach` keeps
+    // within what the edge states for its length.
+    let within_stated = seen <= reach + tol.confusion() || gap.mean <= reach + tol.confusion();
     // A curve with a closed form carries no fit error of its own, so a
     // pcurve standing off it past what the edge states is another curve's
     // description beside it: two edges a little apart taken for one. The
@@ -2661,10 +2653,13 @@ fn fit_to_edge(
         return Ok(Fit::Off);
     }
     let widest_strip = if within_stated {
-        (tol.confusion() * BESIDE).max(stated)
+        (tol.confusion() * BESIDE).max(stated).max(seen)
     } else {
         tol.confusion() * BESIDE
     };
+    if seen > widest_strip + tol.confusion() {
+        return Ok(Fit::Off);
+    }
     // Which way the curve runs along the piece: the reading that keeps
     // the piece's points nearer the curve's at the same share of the way,
     // the quarter points included so a closed curve is told apart too.
@@ -2701,6 +2696,470 @@ fn fit_to_edge(
     Ok(Fit::Beside(Box::new(ribbon)))
 }
 
+/// How far a piece's pcurve, lifted through `placed`, may stand off its
+/// edge's `curve` over `range`: a bound on the distance between the two
+/// over the whole piece, not a reading at some points of it. Sharp to a
+/// quarter of a confusion distance where the two agree to one, or where it
+/// nears `reach`; elsewhere it may stand wider, though not past `reach`
+/// unless the gap does.
+///
+/// A line, a circle or an ellipse against a line, a circle, an ellipse or
+/// an iso line of an analytic surface is bounded in closed form
+/// ([`closed_gap`](crate::pcurve_gap::closed_gap)). Any other pair is
+/// bounded between samples by
+/// [`widest_refined`](crate::pcurve_gap::widest_refined), each span cut at
+/// every knot of either curve and every knot line of either surface it
+/// crosses, so no span holds a change of piece: the gap between the points
+/// the same share of the way along each. Where that stands past a
+/// confusion distance the two may run at different paces, and each is
+/// also bounded against the nearest point of the other found from there;
+/// the narrower bound stands. The curve is read only over the stretch
+/// between the feet of the piece's ends, since an edge's curve and pcurve
+/// may each end anywhere within their vertex's tolerance. Where the bound
+/// passes `reach`, the strip between the two averaged over their lengths
+/// is bounded too (see [`Gap`]).
+///
+/// Found once for each piece while [`remembering_fits`] runs.
+fn lifted_off(
+    curve: &Curve,
+    range: (f64, f64),
+    placed: &SurfaceGeometry,
+    segment: &Segment,
+    reach: f64,
+    tol: Tolerances,
+) -> OgeomResult<Gap> {
+    let key = (
+        (segment.edge.node(), segment.edge.location().clone()),
+        segment.curve.clone(),
+        reach.to_bits(),
+    );
+    let held = FITS.with(|fits| {
+        fits.borrow().as_ref().and_then(|fits| {
+            fits.iter()
+                .find(|(edge, curve, reach, _)| (edge, curve, reach) == (&key.0, &key.1, &key.2))
+                .map(|(.., gap)| *gap)
+        })
+    });
+    if let Some(gap) = held {
+        return Ok(gap);
+    }
+    let gap = bound_lifted_off(curve, range, placed, segment, reach, tol)?;
+    FITS.with(|fits| {
+        if let Some(fits) = fits.borrow_mut().as_mut() {
+            fits.push((key.0, key.1, key.2, gap));
+        }
+    });
+    Ok(gap)
+}
+
+/// How far a piece's lifted pcurve stands off its edge's curve.
+#[derive(Clone, Copy, Debug)]
+struct Gap {
+    /// A bound on the distance over the whole piece.
+    widest: f64,
+    /// Where `widest` passes the reach it was read against, a bound on the
+    /// strip between the two averaged over their lengths, read each way
+    /// round and the wider kept; otherwise `widest`.
+    mean: f64,
+}
+
+/// [`lifted_off`], found afresh.
+fn bound_lifted_off(
+    curve: &Curve,
+    range: (f64, f64),
+    placed: &SurfaceGeometry,
+    segment: &Segment,
+    reach: f64,
+    tol: Tolerances,
+) -> OgeomResult<Gap> {
+    let (lo, hi) = (segment.t0.min(segment.t1), segment.t0.max(segment.t1));
+    if !segment.swapped
+        && let Some((gap, margin)) = crate::pcurve_gap::closed_gap(
+            (curve, range),
+            (&segment.curve, (lo, hi)),
+            placed,
+            reach,
+            tol,
+        )
+    {
+        return Ok(Gap {
+            widest: gap + margin,
+            mean: gap + margin,
+        });
+    }
+    // A point the surface refuses leaves the bound unfound, not its span
+    // bounded by the samples beside it.
+    let lift = |t: f64| -> OgeomResult<(Point, Vector)> {
+        #[cfg(test)]
+        READINGS.with(|n| n.set(n.get() + 1));
+        let (at, along) = segment.at(t, tol)?;
+        let at = into_domain(placed, at);
+        let (du, dv) = placed.d1_at(at.x, at.y, tol)?;
+        Ok((
+            placed.point_at(at.x, at.y, tol)?,
+            du * along.x + dv * along.y,
+        ))
+    };
+    let on_curve = |f: f64| range.0 + (range.1 - range.0) * f;
+    let on_piece = |f: f64| lo + (hi - lo) * f;
+    let direct = |f: f64| -> OgeomResult<Option<Vector>> {
+        let (point, _) = lift(on_piece(f))?;
+        Ok(Some(point - curve.point_at(on_curve(f), tol)?))
+    };
+    // Each way round, from every point of one to a point of the other: the
+    // point found by Newton's method from the same share of the way along,
+    // or from the same share the other way round where that stands nearer.
+    // Any point of the other bounds the distance to it from above.
+    let (clo, chi) = (range.0.min(range.1), range.0.max(range.1));
+    let onto_curve = |f: f64| -> OgeomResult<Option<Vector>> {
+        let (point, _) = lift(on_piece(f))?;
+        let (ahead, behind) = (on_curve(f), on_curve(1.0 - f));
+        let guess = if curve.point_at(ahead, tol)?.distance(point)
+            <= curve.point_at(behind, tol)?.distance(point)
+        {
+            ahead
+        } else {
+            behind
+        };
+        let tau = foot_on(curve, (clo, chi), point, guess, tol)?;
+        Ok(Some(point - curve.point_at(tau, tol)?))
+    };
+    let mut breaks = curve_breaks_within(curve, range, &segment.edge, tol)?;
+    breaks.extend(crate::pcurve_gap::pcurve_breaks(&segment.curve, (lo, hi)));
+    let lines = knot_lines(placed);
+    if hi > lo && !(lines.0.is_empty() && lines.1.is_empty()) {
+        let periods = closure_periods(placed, tol);
+        for t in knot_breaks(segment, &lines, periods, tol)? {
+            breaks.push((t - lo) / (hi - lo));
+        }
+    }
+    // The points every span of the refinement starts from: a sample past a
+    // confusion distance among them shows the two do not agree to one, and
+    // spares the finest refinement.
+    let mut cuts: Vec<f64> = (0..=SPANS_AT_FIRST)
+        .map(|k| f64::from(k) / f64::from(SPANS_AT_FIRST))
+        .chain(breaks.iter().copied().filter(|f| *f > 0.0 && *f < 1.0))
+        .collect();
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    let settle = tol.confusion() * 0.25;
+    // The lifted cuts, read once, bracket a search where Newton's method
+    // stalls.
+    let lifted_cuts = std::cell::OnceCell::new();
+    // The stretch of the curve the piece runs beside: an edge's curve and
+    // pcurve may each end anywhere within their vertex's tolerance, so the
+    // curve may run on past the piece's end. Each end of the curve's range
+    // is moved to the foot, found from there, of the piece's end nearest
+    // it; a closed curve's ends stay where both of the piece's ends are.
+    let covered = std::cell::OnceCell::new();
+    let on_covered = |f: f64| -> OgeomResult<f64> {
+        let [a, b] = match covered.get() {
+            Some(held) => *held,
+            None => {
+                let (start, end) = (lift(lo)?.0, lift(hi)?.0);
+                let mut found = [range.0, range.1];
+                for at in &mut found {
+                    let ours = curve.point_at(*at, tol)?;
+                    let nearer = if start.distance(ours) <= end.distance(ours) {
+                        start
+                    } else {
+                        end
+                    };
+                    *at = foot_on(curve, (clo, chi), nearer, *at, tol)?;
+                }
+                *covered.get_or_init(|| found)
+            }
+        };
+        Ok(a + (b - a) * f)
+    };
+    let onto_piece = |f: f64| -> OgeomResult<Option<Vector>> {
+        let target = curve.point_at(on_covered(f)?, tol)?;
+        let (ahead, behind) = (lift(on_piece(f))?.0, lift(on_piece(1.0 - f))?.0);
+        let mut t = if ahead.distance(target) <= behind.distance(target) {
+            on_piece(f)
+        } else {
+            on_piece(1.0 - f)
+        };
+        // Gauss-Newton on the offset square to the lifted piece, each step
+        // kept only where it comes nearer.
+        let (mut point, mut along) = lift(t)?;
+        for _ in 0..30 {
+            let speed = along.dot(along);
+            if speed <= 0.0 {
+                break;
+            }
+            let next = (t - (point - target).dot(along) / speed).clamp(lo, hi);
+            let (p, d) = lift(next)?;
+            if p.distance(target) >= point.distance(target) {
+                break;
+            }
+            (t, point, along) = (next, p, d);
+        }
+        let offset = point - target;
+        let square = offset.dot(along).abs() <= 1e-6 * offset.magnitude() * along.magnitude()
+            && along.magnitude() > 0.0;
+        if offset.magnitude() <= settle || square {
+            return Ok(Some(-offset));
+        }
+        // Stalled short of a foot, as where the lift's speed vanishes (a
+        // pcurve ending where its surface's chart pinches): a golden-section
+        // search between the lifted cuts either side of the nearest one.
+        // Any point of the piece bounds the distance from above, so the
+        // search only sharpens it.
+        let cuts_lifted: &Vec<(f64, Point)> = match lifted_cuts.get() {
+            Some(held) => held,
+            None => {
+                let mut held = Vec::with_capacity(cuts.len());
+                for &c in &cuts {
+                    held.push((on_piece(c), lift(on_piece(c))?.0));
+                }
+                lifted_cuts.get_or_init(|| held)
+            }
+        };
+        let Some(nearest) = (0..cuts_lifted.len()).min_by(|&a, &b| {
+            cuts_lifted[a]
+                .1
+                .distance(target)
+                .total_cmp(&cuts_lifted[b].1.distance(target))
+        }) else {
+            return Ok(Some(-offset));
+        };
+        let mut best = point;
+        if cuts_lifted[nearest].1.distance(target) < best.distance(target) {
+            best = cuts_lifted[nearest].1;
+        }
+        let (mut a, mut b) = (
+            cuts_lifted[nearest.saturating_sub(1)].0,
+            cuts_lifted[(nearest + 1).min(cuts_lifted.len() - 1)].0,
+        );
+        let ratio = (5.0_f64.sqrt() - 1.0) / 2.0;
+        for _ in 0..60 {
+            let (c, d) = (b - (b - a) * ratio, a + (b - a) * ratio);
+            let (pc, pd) = (lift(c)?.0, lift(d)?.0);
+            for p in [pc, pd] {
+                if p.distance(target) < best.distance(target) {
+                    best = p;
+                }
+            }
+            if pc.distance(target) < pd.distance(target) {
+                b = d;
+            } else {
+                a = c;
+            }
+        }
+        Ok(Some(target - best))
+    };
+    let widest_sample = |read: &dyn Fn(f64) -> OgeomResult<Option<Vector>>| -> OgeomResult<f64> {
+        let mut widest: f64 = 0.0;
+        for &f in &cuts {
+            if let Some(g) = read(f)? {
+                widest = widest.max(g.magnitude());
+            }
+        }
+        Ok(widest)
+    };
+    let wide = (hi - lo).abs().max((range.1 - range.0).abs());
+    let finest = tol.parametric() / wide.max(tol.parametric());
+    // Whether the two agree to a confusion distance, each span refined
+    // until it is bounded within half of one or bends by less than a
+    // quarter; and otherwise, how far apart they stand at most, each span
+    // refined until it is bounded within `reach` or bends as little: the
+    // bound is then as sharp as a quarter of a confusion distance where it
+    // passes `reach`, and no sharper than it needs elsewhere.
+    let bounded = |read: &dyn Fn(f64) -> OgeomResult<Option<Vector>>| -> OgeomResult<f64> {
+        let sampled = widest_sample(read)?;
+        if sampled <= tol.confusion() {
+            let along = crate::pcurve_gap::widest_refined(
+                &read,
+                &breaks,
+                tol.confusion() * 0.5,
+                settle,
+                finest,
+            )?;
+            if along <= tol.confusion() {
+                return Ok(along);
+            }
+        }
+        crate::pcurve_gap::widest_refined(&read, &breaks, reach, settle, finest)
+    };
+    let within = |widest: f64| Gap {
+        widest,
+        mean: widest,
+    };
+    let off = bounded(&direct)?;
+    if off <= tol.confusion() {
+        return Ok(within(off));
+    }
+    // Past a confusion distance the two may only run at different paces,
+    // and the nearest points say how far apart they lie: read where the
+    // same shares stand past `reach`, or where the nearest points sample
+    // as agreeing to a confusion distance.
+    if off <= reach + tol.confusion() && widest_sample(&onto_curve)? > tol.confusion() {
+        return Ok(within(off));
+    }
+    let one_way = bounded(&onto_curve)?;
+    let widest = if one_way >= off {
+        off
+    } else {
+        off.min(one_way.max(bounded(&onto_piece)?))
+    };
+    if widest <= reach + tol.confusion() {
+        return Ok(within(widest));
+    }
+    // The strip between the two averaged over its length, each way round:
+    // each span bounded as `widest_refined` bounds it and weighed by its
+    // chords, refined until its middle bends within an eighth of `reach`
+    // off its chord.
+    let from_piece = |f: f64| -> OgeomResult<Option<(Vector, Point)>> {
+        let Some(gap) = onto_curve(f)? else {
+            return Ok(None);
+        };
+        Ok(Some((gap, lift(on_piece(f))?.0)))
+    };
+    let from_curve = |f: f64| -> OgeomResult<Option<(Vector, Point)>> {
+        let Some(gap) = onto_piece(f)? else {
+            return Ok(None);
+        };
+        Ok(Some((gap, curve.point_at(on_covered(f)?, tol)?)))
+    };
+    let piece_mean = mean_refined(&from_piece, &cuts, reach * 0.125, finest)?;
+    let curve_mean = mean_refined(&from_curve, &cuts, reach * 0.125, finest)?;
+    Ok(Gap {
+        widest,
+        mean: piece_mean.max(curve_mean),
+    })
+}
+
+/// The mean of `|gap(f)|` over `[0, 1]`, weighed by the length of the path
+/// `gap` also gives the points of, bounded from above: each span between
+/// `cuts` is bounded as [`widest_refined`](crate::pcurve_gap::widest_refined)
+/// bounds it (its widest sample and how far its middle bends off the chord)
+/// and weighed by the two chords through its middle, and halved until that
+/// bend is within `settle` or the span is narrower than `finest`. A sample
+/// that cannot be had leaves the mean unbounded.
+fn mean_refined(
+    gap: &dyn Fn(f64) -> OgeomResult<Option<(Vector, Point)>>,
+    cuts: &[f64],
+    settle: f64,
+    finest: f64,
+) -> OgeomResult<f64> {
+    let mut at = Vec::with_capacity(cuts.len());
+    for &f in cuts {
+        let Some(found) = gap(f)? else {
+            return Ok(f64::INFINITY);
+        };
+        at.push((f, found));
+    }
+    let mut spans: Vec<_> = at.windows(2).map(|w| (w[0], w[1])).collect();
+    let (mut strip, mut length) = (0.0, 0.0);
+    let mut widest: f64 = 0.0;
+    while let Some(((a, (va, pa)), (b, (vb, pb)))) = spans.pop() {
+        let middle = f64::midpoint(a, b);
+        let Some((vm, pm)) = gap(middle)? else {
+            return Ok(f64::INFINITY);
+        };
+        let bent = (vm - (va + vb) * 0.5).magnitude();
+        if bent <= settle || b - a <= finest {
+            let bound = va.magnitude().max(vm.magnitude()).max(vb.magnitude()) + bent;
+            let long = pa.distance(pm) + pm.distance(pb);
+            strip += bound * long;
+            length += long;
+            widest = widest.max(bound);
+        } else {
+            spans.push(((a, (va, pa)), (middle, (vm, pm))));
+            spans.push(((middle, (vm, pm)), (b, (vb, pb))));
+        }
+    }
+    Ok(if length > 0.0 { strip / length } else { widest })
+}
+
+/// A bound [`lifted_off`] found: the piece's edge occurrence, its pcurve,
+/// the reach it was read against, and the bound.
+type Remembered = (
+    (ogeom_topo::TShapeId, ogeom_topo::Location),
+    PlanarCurve,
+    u64,
+    Gap,
+);
+
+std::thread_local! {
+    /// The bounds found while [`remembering_fits`] runs on this thread.
+    static FITS: std::cell::RefCell<Option<Vec<Remembered>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with every bound [`lifted_off`] finds on this thread kept for
+/// the rest of it: the closed forms' gate on a face and the face's chart
+/// walk then bound each of its pieces once.
+pub(crate) fn remembering_fits<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Vec<Remembered>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let held = self.0.take();
+            FITS.with(|fits| *fits.borrow_mut() = held);
+        }
+    }
+    let _restore = Restore(FITS.with(|fits| fits.replace(Some(Vec::new()))));
+    f()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The points [`bound_lifted_off`] has lifted on this thread.
+    static READINGS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// The spans [`widest_refined`](crate::pcurve_gap::widest_refined) cuts a
+/// stretch into before any break.
+const SPANS_AT_FIRST: u32 = 32;
+
+/// Where `curve`'s smoothness may drop inside `range`, as fractions of the
+/// way along it: a spline's knots, a trimmed spline's, and a curve drawn on
+/// a surface's, its pcurve's knots and where that crosses the surface's
+/// knot lines.
+fn curve_breaks_within(
+    curve: &Curve,
+    range: (f64, f64),
+    edge: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Vec<f64>> {
+    Ok(match curve {
+        Curve::BSpline(_) => crate::pcurve_gap::curve_breaks(curve, range),
+        Curve::Trimmed(trimmed) => {
+            // Within its domain, the basis's parameter, or mirrored across
+            // the domain: the same shares of the basis's stretch.
+            let (a, b) = trimmed.domain();
+            let basis = if trimmed.is_reversed() {
+                (a + b - range.0, a + b - range.1)
+            } else {
+                range
+            };
+            curve_breaks_within(trimmed.basis(), basis, edge, tol)?
+        }
+        Curve::OnSurface(on) => {
+            let mut breaks = crate::pcurve_gap::pcurve_breaks(on.pcurve(), range);
+            let lines = knot_lines(on.surface());
+            if range.1 != range.0 && !(lines.0.is_empty() && lines.1.is_empty()) {
+                let drawn = Segment {
+                    edge: edge.clone(),
+                    curve: on.pcurve().clone(),
+                    t0: range.0,
+                    t1: range.1,
+                    shift: Vector2::new(0.0, 0.0),
+                    swapped: false,
+                    ribbon: None,
+                };
+                let periods = closure_periods(on.surface(), tol);
+                for t in knot_breaks(&drawn, &lines, periods, tol)? {
+                    breaks.push((t - range.0) / (range.1 - range.0));
+                }
+            }
+            breaks
+        }
+        _ => Vec::new(),
+    })
+}
+
 /// A chart point brought into the surface's domain where a pcurve fitted
 /// along its border strays past it by rounding, a millionth of the span or
 /// less; any further is left for the evaluation to refuse.
@@ -2718,12 +3177,6 @@ pub(crate) fn into_domain(surface: &SurfaceGeometry, at: Point2) -> Point2 {
         onto(at.x, u0, u1, surface.is_periodic_u()),
         onto(at.y, v0, v1, surface.is_periodic_v()),
     )
-}
-
-/// The distance from `target` to `curve` over `range`: the best of a
-/// sampling, narrowed by golden sections about it.
-fn nearest(curve: &Curve, range: (f64, f64), target: Point, tol: Tolerances) -> OgeomResult<f64> {
-    Ok(nearest_on(curve, range, target, tol)?.1)
 }
 
 /// The parameter of `curve` over `range` nearest `target`, and how far it
@@ -4380,8 +4833,105 @@ impl<'a> Isoline<'a> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test code")]
 mod tests {
     use super::*;
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// How many points [`bound_lifted_off`] lifts while `f` runs.
+    fn readings<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let before = READINGS.with(core::cell::Cell::get);
+        let out = f();
+        (out, READINGS.with(core::cell::Cell::get) - before)
+    }
+
+    /// Every pcurve of a box, a drum, a cone, a ball and a torus, placed
+    /// off the origin and tilted, is bounded in closed form: the chart
+    /// rectangles and discs of ordinary solids are taken without lifting a
+    /// point of any pcurve.
+    #[test]
+    fn the_primitives_pcurves_are_bounded_without_lifting_a_point() {
+        use crate::primitive::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
+        use ogeom_math::{Direction, Frame};
+        let mut model = Model::new();
+        let tilt = Direction::new(Vector::new(0.0, 0.6, 0.8), T).unwrap();
+        let frame = Frame::new(Point::new(12.5, -7.25, 3.0), tilt, Direction::X, T).unwrap();
+        let solids = [
+            make_box(&mut model, frame, (3.0, 4.0, 5.0), T)
+                .unwrap()
+                .shape,
+            make_cylinder(&mut model, frame, 2.0, 5.0, T).unwrap().shape,
+            make_cone(&mut model, frame, 3.0, 1.0, 4.0, T)
+                .unwrap()
+                .shape,
+            make_sphere(&mut model, frame, 2.5, T).unwrap().shape,
+            make_torus(&mut model, frame, 4.0, 1.5, T).unwrap().shape,
+        ];
+        for solid in &solids {
+            for face in
+                ogeom_topo::explore_unique(&model, solid, ogeom_topo::ShapeType::Face).unwrap()
+            {
+                let (wide, lifted) = readings(|| runs_wide_of_an_edge(&model, &face, T).unwrap());
+                assert!(!wide);
+                assert_eq!(lifted, 0);
+            }
+        }
+    }
+
+    /// A cubic spline pcurve on a plane, against its own image on the plane
+    /// as the edge's curve: the two agree to rounding, and the bound is had
+    /// from one reading of the points the refinement starts from, each knot
+    /// among them, and one more of those points and the middles of the
+    /// spans between them: no span is halved.
+    #[test]
+    fn a_pcurve_on_its_own_image_is_bounded_in_one_pass() {
+        use ogeom_geom::{BSpline2d, CurveOnSurface, PlaneSurface};
+        use ogeom_math::{KnotVector, Plane};
+        let knots = KnotVector::new(
+            vec![0.0, 0.0, 0.0, 0.0, 0.3, 0.55, 0.8, 1.0, 1.0, 1.0, 1.0],
+            3,
+        )
+        .unwrap();
+        let poles = [
+            (0.0, 0.0),
+            (1.0, 2.0),
+            (2.0, -1.0),
+            (3.0, 3.0),
+            (4.0, 0.0),
+            (5.0, 1.0),
+            (6.0, 0.0),
+        ];
+        let pcurve: PlanarCurve = BSpline2d::new(
+            knots,
+            poles.iter().map(|&(x, y)| Point2::new(x, y)).collect(),
+            T,
+        )
+        .unwrap()
+        .into();
+        let plane: SurfaceGeometry = PlaneSurface::new(Plane::XY).into();
+        let curve = Curve::OnSurface(Box::new(CurveOnSurface::new(pcurve.clone(), plane.clone())));
+        let mut model = Model::new();
+        let edge = model.add_vertex(ogeom_topo::VertexData::new(Point::ORIGIN));
+        let segment = Segment {
+            edge,
+            curve: pcurve,
+            t0: 0.0,
+            t1: 1.0,
+            shift: Vector2::new(0.0, 0.0),
+            swapped: false,
+            ribbon: None,
+        };
+        let (off, lifted) = readings(|| {
+            bound_lifted_off(&curve, (0.0, 1.0), &plane, &segment, 1e-5, T)
+                .unwrap()
+                .widest
+        });
+        assert!(off <= 1e-12, "{off:e}");
+        // 33 points and the 3 knots, then the same 36 points and the middles
+        // of their 35 spans.
+        assert_eq!(lifted, 36 + 36 + 35);
+    }
 
     /// Each short rule integrates every polynomial of degree below twice
     /// its points exactly, on a panel away from the origin.
